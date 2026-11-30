@@ -143,7 +143,6 @@ export default function App() {
           <div className="scene-edge"/>
           <div className="hud-layer">
             <div className="scene-corner top-left"/><div className="scene-corner top-right"/><div className="scene-corner bottom-left"/><div className="scene-corner bottom-right"/>
-            {onlineMode && <OnlineOverlay online={onlineApi.online} playerName={playerName} now={onlineApi.now} onExit={() => { setOnlineMode(false); setMenuStep('menu'); }}/>}
             {onlineMode && intro ? null : intro ? <>
               <div className="intro-shade"/>
               <div className="scene-index"><span className="live-dot"/> SUBLEVEL 06 <span className="index-line"/> PRIVATE TABLE</div>
@@ -212,6 +211,8 @@ export default function App() {
           {game.dead === 'player' && (game.phase === 'ROUND_RESULT' || (game.phase === 'ENDING_DEATH' && game.storyStage === 'fall')) && <div className={`player-death-overlay ${CONFIG.GORE_LEVEL === 'low' ? 'low-gore' : ''}`}>
             {CONFIG.GORE_LEVEL !== 'low' && <svg className="blood-overlay" viewBox="0 0 1440 810"><path d="M0 0h130l-65 110 95 80-130-40L0 290zm1440 0h-165l75 95-70 155 100-65 60 110zM0 810V650l120 40 100-35-20 80 100 75zm1440 0h-280l80-120 80 30 120-130z"/><g stroke="#d0d2bb" strokeWidth="1" fill="none" opacity=".4"><path d="M930 320l-230-70-180-140M930 320l130-290M930 320l330 140 180-20M930 320l-20 160 220 330M930 320L500 670l-80 140M700 250l-60 80-180 20M1060 30l10 160 180 20M910 480l-130 70-50 260"/></g></svg>}
           </div>}
+          {/* Above the death fade, so a guest who is out can still see the room and leave. */}
+          {onlineMode && <div className="online-layer"><OnlineOverlay online={onlineApi.online} playerName={playerName} now={onlineApi.now} onExit={() => { setOnlineMode(false); setMenuStep('menu'); }}/></div>}
           {game.storyStage === 'prologue' && <div className="prologue-overlay" key={game.cinematic?.startedAt}>
             <div className="flashback">
               <div className="fb-card fb-invite"><div className="invite">

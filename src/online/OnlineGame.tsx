@@ -20,6 +20,8 @@ export default function OnlineOverlay({ online, playerName, now, onExit }: { onl
   // Server messages ("Wait for the deal.") fade on their own.
   useEffect(() => { if (!error) return; const id = setTimeout(online.clearError, 3500); return () => clearTimeout(id); }, [error]);
   const leave = () => { online.leave(); onExit(); };
+  /** Back to the online start panel (find another match or open a room), keeping the guest's name. */
+  const backToLobby = () => { online.leave(); setCodeDraft(''); };
   const table = view?.table ?? null;
   const out = view?.stage === 'playing' && (!table || table.phase === 'over');
   return <>
@@ -34,10 +36,16 @@ export default function OnlineOverlay({ online, playerName, now, onExit }: { onl
     </div>}
     {view?.stage === 'lobby' && <OnlineLobby view={view} now={now} clockOffset={online.clockOffset} onStart={online.start} onLeave={leave}/>}
     {view && view.stage !== 'lobby' && <div className="online-code"><span className="rec-dot"/>LIVE · ROOM {view.code}{view.stage !== 'finished' && <button className="text-button" onClick={leave}><ArrowLeft size={12}/>Leave</button>}</div>}
-    {out && view && <div className="online-banner">{view.seats[view.you]?.alive ? 'You survived this table. Waiting for the other tables…' : 'You are out. You are the audience now.'}<Feeds view={view}/></div>}
+    {out && view && (view.seats[view.you]?.alive
+      ? <div className="online-banner">You survived this table. Waiting for the other tables…<Feeds view={view}/></div>
+      : <div className="online-banner out"><span className="small-label">SIGNAL LOST</span><h2>You are out.</h2>
+        <p>You are the audience now. The other tables play on without you.</p><Feeds view={view}/>
+        <div className="online-banner-actions"><button className="primary-button" onClick={backToLobby}><span>Back to lobby</span><ArrowRight size={16}/></button>
+          <button className="text-button" onClick={leave}><ArrowLeft size={14}/>Main menu</button></div></div>)}
     {view?.stage === 'finished' && <div className="online-banner finished"><span className="small-label">THE LAST GUEST</span><h2>{view.winner !== null ? view.seats[view.winner].name : '—'}</h2>
       <p>{view.winner === view.you ? 'The door opens for you. The audience has voted.' : 'The door opens. Not for you.'}</p>
-      <button className="primary-button" onClick={leave}>Back to menu</button></div>}
+      <div className="online-banner-actions"><button className="primary-button" onClick={backToLobby}><span>Play again</span><ArrowRight size={16}/></button>
+        <button className="text-button" onClick={leave}><ArrowLeft size={14}/>Main menu</button></div></div>}
     {error && <div className="online-error" role="alert" onClick={online.clearError}>{error}</div>}
     {status === 'reconnecting' && <div className="online-error">Connection lost. Reconnecting…</div>}
     {view?.stage === 'lobby' && <button className="text-button online-leave" onClick={leave}><ArrowLeft size={14}/>Leave</button>}

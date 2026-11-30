@@ -40,6 +40,8 @@ a { color: inherit; text-decoration: none; }
 .scene-edge { position: absolute; inset: 0; box-shadow: inset 0 0 100px 25px #02090340; pointer-events: none; z-index: 1; }
 .hud-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
 .hud-layer button, .hud-layer a, .hud-layer input, .hud-layer select, .hud-layer textarea, .hud-layer label { pointer-events: auto; }
+.online-layer { position: absolute; inset: 0; pointer-events: none; z-index: 14; }
+.online-layer button, .online-layer a, .online-layer input, .online-layer label { pointer-events: auto; }
 .scene-corner { position: absolute; width: 12px; height: 12px; border-color: #bbc09c6b; border-style: solid; z-index: 2; }
 .top-left { top: 16px; left: 16px; border-width: 1px 0 0 1px; }.top-right { top: 16px; right: 16px; border-width: 1px 1px 0 0; }
 .bottom-left { bottom: 16px; left: 16px; border-width: 0 0 1px 1px; }.bottom-right { bottom: 16px; right: 16px; border-width: 0 1px 1px 0; }
@@ -344,6 +346,10 @@ h1 > span { color: #aeb99b; }
 .online-banner { position: absolute; left: 50%; top: 42%; transform: translate(-50%, -50%); z-index: 13; max-width: 620px; text-align: center; font-family: 'Courier New', monospace; font-size: 18px; color: #e9e1c9; background: #000000c8; padding: 22px 28px; border-left: 2px solid #b0403a; }
 .online-banner.finished h2 { margin: 10px 0; font-family: 'DM Sans', sans-serif; font-size: 52px; color: #e7b06f; text-transform: uppercase; }
 .online-banner.finished p { font-size: 13px; color: #c9cdb5; margin: 0 0 18px; }
+.online-banner.out h2 { margin: 8px 0 6px; font-family: 'DM Sans', sans-serif; font-size: 44px; color: #d9563f; text-transform: uppercase; }
+.online-banner.out p { font-size: 13px; color: #c9cdb5; margin: 0 0 12px; }
+.online-banner-actions { display: flex; gap: 18px; align-items: center; justify-content: center; margin-top: 18px; }
+.online-banner-actions .primary-button { display: inline-flex; gap: 10px; align-items: center; }
 .online-feeds { list-style: none; margin: 14px 0 0; padding: 0; font-size: 11px; letter-spacing: 1px; color: #a9b494; text-align: left; }
 .online-feeds li { padding: 4px 0; border-top: 1px solid #6d745c33; }
 .online-error { position: absolute; left: 50%; top: 70px; transform: translateX(-50%); z-index: 20; background: #3a0f0de6; border: 1px solid #b0403a; color: #f3d6cf; font-size: 12px; padding: 8px 14px; cursor: pointer; }
