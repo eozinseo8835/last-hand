@@ -39,7 +39,7 @@ a { color: inherit; text-decoration: none; }
 .pixel-canvas.is-cinematic { image-rendering: auto; }
 .scene-edge { position: absolute; inset: 0; box-shadow: inset 0 0 100px 25px #02090340; pointer-events: none; z-index: 1; }
 .hud-layer { position: absolute; inset: 0; pointer-events: none; z-index: 2; }
-.hud-layer button, .hud-layer a { pointer-events: auto; }
+.hud-layer button, .hud-layer a, .hud-layer input, .hud-layer select, .hud-layer textarea, .hud-layer label { pointer-events: auto; }
 .scene-corner { position: absolute; width: 12px; height: 12px; border-color: #bbc09c6b; border-style: solid; z-index: 2; }
 .top-left { top: 16px; left: 16px; border-width: 1px 0 0 1px; }.top-right { top: 16px; right: 16px; border-width: 1px 1px 0 0; }
 .bottom-left { bottom: 16px; left: 16px; border-width: 0 0 1px 1px; }.bottom-right { bottom: 16px; right: 16px; border-width: 0 1px 1px 0; }
