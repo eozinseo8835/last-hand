@@ -8,7 +8,7 @@
  * The Durable Object keeps the whole room (src/online/room.ts) and is the only place that knows
  * the deck, both hands and the bullet chamber. Every browser gets a view made for its own seat.
  */
-import { act, createRoom, disconnect, joinRoom, nextWakeAt, prepareMatch, startGame, tick, viewFor, type Room } from '../../src/online/room';
+import { act, createRoom, disconnect, joinRoom, nextWakeAt, prepareMatch, setRoomSize, startGame, tick, viewFor, type Room } from '../../src/online/room';
 import { MATCH_JOIN_WAIT_MS, cleanPlayerName, normalizeRoomCode, randomRoomCode, type ClientMessage, type QueueClientMessage, type QueueServerMessage, type ServerMessage } from '../../src/online/protocol';
 import { canStartAlone, decideMatch, type Waiting } from '../../src/online/queue';
 import type { DurableObjectNamespace, DurableObjectState, WebSocketWithAttachment } from './cf';
@@ -97,6 +97,8 @@ export class LastHandRoom {
       send({ t: 'welcome', seat: joined.seat, token: joined.token, code: room.code });
     } else if (seat === undefined) {
       send({ t: 'error', message: 'Join the room first.' }); return;
+    } else if (message.t === 'size') {
+      const error = setRoomSize(room, seat, message.size); if (error) send({ t: 'error', message: error });
     } else if (message.t === 'start') {
       const error = startGame(room, seat, now, Math.random); if (error) send({ t: 'error', message: error });
     } else if (message.t === 'act') {

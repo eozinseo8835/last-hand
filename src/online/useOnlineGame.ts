@@ -187,7 +187,9 @@ export function useOnlineGame(playerName: string, enabled: boolean) {
 
   const act = (a: Parameters<typeof online.act>[0]) => { if (enabled) online.act(a); };
   return {
-    game, online, opponentName, now, displayRound: table?.round ?? 0, decided: !!table && table.phase === 'deciding' && table.myDone,
+    game, online, opponentName, now, displayRound: table?.round ?? 0,
+    /** Rooms in this bracket: 1 for a 1v1 room, 2 for four guests, 3 for eight. */
+    totalRooms: Math.max(1, Math.round(Math.log2(online.view?.size ?? 8))), decided: !!table && table.phase === 'deciding' && table.myDone,
     hit: () => act('hit'), stand: () => act('stand'), fold: () => act('fold'),
     spinCylinder: () => { if (shooting && !trigger.held && trigger.progress === 0 && !spinBusy && !gunArriving) act('spin'); },
     beginTriggerHold, endTriggerHold, finishSpeech,

@@ -3,7 +3,7 @@
  * and automatic rejoin (same seat) if the connection drops.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { normalizeRoomCode, type Action, type ClientMessage, type QueueClientMessage, type QueueServerMessage, type RoomView, type ServerMessage } from './protocol';
+import { normalizeRoomCode, type Action, type RoomSize, type ClientMessage, type QueueClientMessage, type QueueServerMessage, type RoomView, type ServerMessage } from './protocol';
 
 /** Set at build time in .env.production as VITE_SERVER_URL, e.g. https://last-hand-server.<you>.workers.dev */
 export const SERVER_URL: string = (import.meta.env?.VITE_SERVER_URL as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -22,6 +22,8 @@ export function useOnline(playerName: string) {
   const queueSocket = useRef<WebSocket | null>(null);
   const socket = useRef<WebSocket | null>(null), wanted = useRef<string | null>(null), retries = useRef(0), retryTimer = useRef<number | null>(null);
   const nameRef = useRef(playerName); nameRef.current = playerName;
+  /** The size chosen on Create, sent once the creator is seated (and so is the host). */
+  const pendingSize = useRef<RoomSize | null>(null);
 
   const send = useCallback((message: ClientMessage) => {
     const ws = socket.current; if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
@@ -35,7 +37,10 @@ export function useOnline(playerName: string) {
     ws.onopen = () => { retries.current = 0; ws.send(JSON.stringify({ t: 'join', name: nameRef.current, token: readToken(code) } satisfies ClientMessage)); };
     ws.onmessage = event => {
       let message: ServerMessage; try { message = JSON.parse(String(event.data)); } catch { return; }
-      if (message.t === 'welcome') { saveToken(code, message.token); setState(s => ({ ...s, status: 'open' })); }
+      if (message.t === 'welcome') {
+        saveToken(code, message.token); setState(s => ({ ...s, status: 'open' }));
+        if (pendingSize.current) { ws.send(JSON.stringify({ t: 'size', size: pendingSize.current } satisfies ClientMessage)); pendingSize.current = null; }
+      }
       else if (message.t === 'state') setState(s => ({ ...s, status: 'open', view: message.view, clockOffset: message.view.serverNow - Date.now() }));
       else if (message.t === 'error') setState(s => ({ ...s, error: message.message }));
     };
@@ -49,8 +54,9 @@ export function useOnline(playerName: string) {
     };
   }, []);
 
-  /** Ask the server for a fresh room code, then open it. */
-  const create = useCallback(async () => {
+  /** Ask the server for a fresh room code, then open it with the chosen number of seats. */
+  const create = useCallback(async (size: RoomSize = 8) => {
+    pendingSize.current = size;
     setState(s => ({ ...s, status: 'connecting', error: null }));
     try {
       const response = await fetch(`${SERVER_URL}/api/new`, { cache: 'no-store' });
@@ -63,12 +69,12 @@ export function useOnline(playerName: string) {
   const join = useCallback((raw: string) => {
     const code = normalizeRoomCode(raw);
     if (!code) { setState(s => ({ ...s, error: 'Room codes are 4 letters or numbers.' })); return; }
-    retries.current = 0; open(code);
+    pendingSize.current = null; retries.current = 0; open(code);
   }, [open]);
 
   /** Join the matchmaking queue; when the server matches us, it hands over a room code and we join that room. */
   const findMatch = useCallback(() => {
-    queueSocket.current?.close();
+    pendingSize.current = null; queueSocket.current?.close();
     const ws = new WebSocket(`${SERVER_URL.replace(/^http/, 'ws')}/api/queue`); queueSocket.current = ws;
     setState(s => ({ ...s, status: 'queue', error: null, queue: null }));
     ws.onopen = () => ws.send(JSON.stringify({ t: 'queue', name: nameRef.current } satisfies QueueClientMessage));
@@ -94,9 +100,10 @@ export function useOnline(playerName: string) {
   }, [send]);
 
   const start = useCallback(() => send({ t: 'start' }), [send]);
+  const setSize = useCallback((size: RoomSize) => send({ t: 'size', size }), [send]);
   const act = useCallback((action: Action) => send({ t: 'act', action }), [send]);
   const clearError = useCallback(() => setState(s => ({ ...s, error: null })), []);
 
   useEffect(() => () => { wanted.current = null; if (retryTimer.current) clearTimeout(retryTimer.current); socket.current?.close(); const q = queueSocket.current; queueSocket.current = null; q?.close(); }, []);
-  return { ...state, create, join, leave, start, act, clearError, findMatch, startNow, cancelQueue };
+  return { ...state, create, join, leave, start, setSize, act, clearError, findMatch, startNow, cancelQueue };
 }

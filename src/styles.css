@@ -330,6 +330,13 @@ h1 > span { color: #aeb99b; }
 .seat-list li small { font-size: 8px; letter-spacing: 1.2px; color: #c4a275; }
 .seat-list li.human { color: #e2e5cf; border-color: #89936b88; }
 .seat-list li.you { border-color: #caa372; }
+.size-picker { display: flex; gap: 6px; width: 100%; }
+.size-picker button { flex: 1; height: 34px; background: #070c08; border: 1px solid #6d745c88; color: #a9b29a; font-family: 'Courier New', monospace; font-size: 12px; letter-spacing: 1.5px; text-transform: uppercase; cursor: pointer; }
+.size-picker button:hover:not(:disabled) { border-color: #caa37299; color: #e2e5cf; }
+.size-picker button.chosen { background: #caa37222; border-color: #caa372; color: #f0d6a8; }
+.size-picker button:disabled { opacity: .35; cursor: not-allowed; }
+.size-note { font-size: 10px; color: #8d9a7f; letter-spacing: .5px; margin-top: -4px; }
+.seat-list.seats-2 { grid-template-columns: 1fr; }
 .lobby-note { display: flex; align-items: center; gap: 6px; }
 .online-topbar { position: absolute; top: 24px; left: 50%; transform: translateX(-50%); display: flex; gap: 18px; align-items: center; font-family: 'Courier New', monospace; font-size: 11px; letter-spacing: 2px; color: #c9b9a0; background: #000000a0; padding: 6px 14px; border-left: 2px solid #b0403a; z-index: 12; white-space: nowrap; }
 .online-topbar b { color: #e7b06f; }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { act, createRoom, disconnect, handWinner, joinRoom, nextWakeAt, prepareMatch, startGame, tick, viewFor, type Room } from './room';
+import { act, createRoom, disconnect, handWinner, joinRoom, nextWakeAt, prepareMatch, setRoomSize, startGame, tick, viewFor, type Room } from './room';
 import { DEAL_MS, FORCED_SHOT_MS, GUN_SLIDE_MS, ONLINE_DECISION_MS, ONLINE_TRIGGER_MS, RESULT_MS, REVEAL_MS, SPIN_MS, TRIGGER_HOLD_MS, isHidden, normalizeRoomCode, randomRoomCode } from './protocol';
 import type { Card } from '../game';
 
@@ -182,6 +182,51 @@ describe('computer guests, dropped players and the bracket', () => {
     tick(room, 1000 + DEAL_MS, random);
     const wake = nextWakeAt(room)!;
     expect(wake).toBeGreaterThan(1000 + DEAL_MS); expect(wake).toBeLessThanOrEqual(1000 + DEAL_MS + ONLINE_DECISION_MS);
+  });
+});
+
+describe('room size (1v1, four or eight guests)', () => {
+  /** Lets the computer play every seat until one guest is left; returns the bracket rooms played. */
+  function playOut(room: Room, random: () => number) {
+    let now = 0; const rooms: number[] = [];
+    while (room.stage === 'playing' && now < 30 * 60_000) { tick(room, now, random); if (rooms.at(-1) !== room.bracketRoom) rooms.push(room.bracketRoom); now += 250; }
+    return rooms;
+  }
+  it('a 1v1 room has two seats, refuses a third guest, and is one table to the finish', () => {
+    const room = createRoom('ONE1', 2), random = seeded(61);
+    joinRoom(room, 'Austin', undefined, token); joinRoom(room, 'Minji', undefined, token);
+    expect(joinRoom(room, 'late', undefined, token)).toMatchObject({ error: 'This table is full (2 guests).' });
+    expect(startGame(room, 0, 0, random)).toBeNull();
+    expect(room.tables).toHaveLength(1); expect(room.seats.some(s => s.kind === 'ai')).toBe(false);
+    expect(viewFor(room, 0, 0)).toMatchObject({ size: 2, feeds: [] });
+    disconnect(room, 0); disconnect(room, 1);
+    expect(playOut(room, random)).toEqual([1]);
+    expect(room.stage).toBe('finished'); expect(room.seats.filter(s => s.alive)).toHaveLength(1);
+  });
+  it('a lone guest in a 1v1 room plays one computer guest', () => {
+    const room = createRoom('ONE2', 2), random = seeded(62);
+    joinRoom(room, 'Austin', undefined, token); startGame(room, 0, 0, random);
+    expect(room.seats.map(s => s.kind)).toEqual(['human', 'ai']); expect(room.tables).toHaveLength(1);
+  });
+  it('four guests play two tables, then a final', () => {
+    const room = createRoom('FOUR', 4), random = seeded(63);
+    joinRoom(room, 'Austin', undefined, token); startGame(room, 0, 0, random);
+    expect(room.tables).toHaveLength(2); disconnect(room, 0);
+    expect(playOut(room, random)).toEqual([1, 2]); expect(room.seats.filter(s => s.alive)).toHaveLength(1);
+  });
+  it('only the host changes the size, only in the lobby, never below the seats in use, and not in matched rooms', () => {
+    const { room } = lobby(2);
+    expect(setRoomSize(room, 1, 2)).toBe('Only the host can change the room size.');
+    expect(setRoomSize(room, 0, 3)).toBe('Rooms have 2, 4 or 8 seats.');
+    expect(setRoomSize(room, 0, 2)).toBeNull(); expect(room.seats).toHaveLength(2);
+    expect(setRoomSize(room, 0, 8)).toBeNull(); expect(room.seats).toHaveLength(8); expect(room.seats[1].name).toBe('Player 2');
+    joinRoom(room, 'Third', undefined, token);
+    expect(setRoomSize(room, 0, 2)).toBe('3 guests are already seated.');
+    expect(setRoomSize(room, 0, 4)).toBeNull();
+    startGame(room, 0, 0, seeded());
+    expect(setRoomSize(room, 0, 8)).toBe('The game has already started.');
+    const matched = createRoom('MTCH'); prepareMatch(matched, 2, 0, 1000); joinRoom(matched, 'A', undefined, token);
+    expect(setRoomSize(matched, 0, 2)).toBe('Matched rooms always have 8 seats.');
   });
 });
 

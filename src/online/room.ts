@@ -1,12 +1,12 @@
 /**
- * The online room, run by the server: eight seats, a bracket of three rooms (8 → 4 → 2 → 1 guests),
- * and a 1v1 table for every pair. Pure data and functions (no network, no timers), so it can be tested
+ * The online room, run by the server: 2, 4 or 8 seats, a bracket of rooms (8 → 4 → 2 → 1 guests; a 2-seat room is
+ * a single 1v1 table), and a 1v1 table for every pair. Pure data and functions (no network, no timers), so it can be tested
  * and so the server can save it between messages. Time is always passed in as `now` (ms).
  */
 import { createDeck, createRevolver, fireRevolver, handScore, shuffleDeck, type Card, type RandomSource, type Revolver } from '../game';
 import { OPPONENTS, opponentAction, type RoomNumber } from '../campaign';
 import {
-  DEAL_MS, FORCED_SHOT_MS, GUN_SLIDE_MS, MAX_SEATS, ONLINE_DECISION_MS, ONLINE_TRIGGER_MS, RESULT_MS, REVEAL_MS, SPIN_MS, TRIGGER_HOLD_MS,
+  DEAL_MS, FORCED_SHOT_MS, GUN_SLIDE_MS, MAX_SEATS, isRoomSize, ONLINE_DECISION_MS, ONLINE_TRIGGER_MS, RESULT_MS, REVEAL_MS, SPIN_MS, TRIGGER_HOLD_MS,
   cleanPlayerName, type Action, type FeedView, type RoomStage, type RoomView, type SeatKind, type TablePhase, type TableView, type ViewCard,
 } from './protocol';
 
@@ -31,9 +31,22 @@ export type Room = {
 export const MAX_FOLDS_ONLINE = 3;
 const AI_NAMES = ['GUEST 01', 'GUEST 02', 'GUEST 03', 'GUEST 04', 'GUEST 05', 'GUEST 06', 'GUEST 07', 'GUEST 08'];
 
-export function createRoom(code: string): Room {
+const emptySeat = (): Seat => ({ name: '', kind: 'empty', token: null, connected: false, alive: true, table: null });
+
+export function createRoom(code: string, size: number = MAX_SEATS): Room {
   return { code, stage: 'lobby', bracketRoom: 1, host: null, tables: [], winner: null,
-    seats: Array.from({ length: MAX_SEATS }, () => ({ name: '', kind: 'empty' as SeatKind, token: null, connected: false, alive: true, table: null })) };
+    seats: Array.from({ length: isRoomSize(size) ? size : MAX_SEATS }, emptySeat) };
+}
+
+/** The host picks 1v1, four or eight seats before the game starts. Seats already taken are never removed. */
+export function setRoomSize(room: Room, by: number, size: unknown): string | null {
+  if (room.stage !== 'lobby') return 'The game has already started.';
+  if (by !== room.host) return 'Only the host can change the room size.';
+  if (!isRoomSize(size)) return 'Rooms have 2, 4 or 8 seats.';
+  if (room.autoStartAt) return 'Matched rooms always have 8 seats.';
+  if (room.seats.slice(size).some(s => s.kind !== 'empty')) return `${room.seats.filter(s => s.kind !== 'empty').length} guests are already seated.`;
+  room.seats = size < room.seats.length ? room.seats.slice(0, size) : [...room.seats, ...Array.from({ length: size - room.seats.length }, emptySeat)];
+  return null;
 }
 
 /** Joins (or rejoins, with the token from an earlier welcome) and returns the seat, or an error for the player. */
@@ -44,7 +57,7 @@ export function joinRoom(room: Room, rawName: unknown, token: string | undefined
   }
   if (room.stage !== 'lobby') return { error: 'This game has already started.' };
   const seat = room.seats.findIndex(s => s.kind === 'empty');
-  if (seat < 0) return { error: 'This table is full (8 guests).' };
+  if (seat < 0) return { error: `This table is full (${room.seats.length} guests).` };
   const fresh = newToken();
   room.seats[seat] = { name: cleanPlayerName(rawName, `GUEST ${String(seat + 1).padStart(2, '0')}`), kind: 'human', token: fresh, connected: true, alive: true, table: null };
   if (room.host === null || room.seats[room.host].kind !== 'human') room.host = seat;
@@ -55,7 +68,7 @@ export function joinRoom(room: Room, rawName: unknown, token: string | undefined
 export function disconnect(room: Room, seat: number) {
   const s = room.seats[seat]; if (!s) return;
   s.connected = false;
-  if (room.stage === 'lobby') { room.seats[seat] = { name: '', kind: 'empty', token: null, connected: false, alive: true, table: null }; }
+  if (room.stage === 'lobby') { room.seats[seat] = emptySeat(); }
   if (room.host === seat) { const next = room.seats.findIndex(other => other.kind === 'human' && other.connected); room.host = next >= 0 ? next : null; }
 }
 
@@ -65,7 +78,7 @@ const aiControlled = (room: Room, seat: number) => room.seats[seat].kind !== 'hu
 export function prepareMatch(room: Room, expectedHumans: number, now: number, waitMs: number) {
   room.expectedHumans = expectedHumans; room.autoStartAt = now + waitMs;
 }
-/** The host starts: empty seats are filled by computer guests and the eight are paired at random. */
+/** The host starts: empty seats are filled by computer guests and everyone is paired at random. */
 export function startGame(room: Room, by: number, now: number, random: RandomSource): string | null {
   if (room.stage !== 'lobby') return 'The game has already started.';
   if (by !== room.host) return 'Only the host can start the game.';
@@ -161,7 +174,7 @@ function fire(room: Room, table: Table, seat: number, forced: boolean, now: numb
 export function tick(room: Room, now: number, random: RandomSource) {
   if (room.stage === 'lobby' && room.autoStartAt) {
     const seated = room.seats.filter(s => s.kind === 'human').length;
-    if (seated > 0 && (now >= room.autoStartAt || seated >= (room.expectedHumans ?? MAX_SEATS))) beginGame(room, now, random);
+    if (seated > 0 && (now >= room.autoStartAt || seated >= (room.expectedHumans ?? room.seats.length))) beginGame(room, now, random);
     else if (seated === 0 && now >= room.autoStartAt + 60_000) room.autoStartAt = null;   // nobody came
   }
   if (room.stage !== 'playing') return;
@@ -254,7 +267,7 @@ export function nextWakeAt(room: Room): number | null {
 export function viewFor(room: Room, you: number, now: number): RoomView {
   const mine = room.tables.find(t => t.seats.includes(you)) ?? null;
   return {
-    code: room.code, stage: room.stage, bracketRoom: room.bracketRoom, you, serverNow: now, winner: room.winner, autoStartAt: room.autoStartAt ?? null,
+    code: room.code, stage: room.stage, bracketRoom: room.bracketRoom, size: room.seats.length, you, serverNow: now, winner: room.winner, autoStartAt: room.autoStartAt ?? null,
     guestsRemaining: room.seats.filter(s => s.kind !== 'empty' && s.alive).length,
     seats: room.seats.map((s, seat) => ({ seat, name: s.name, kind: s.kind, connected: s.kind === 'ai' || s.connected, alive: s.alive, table: s.table, host: seat === room.host })),
     table: mine ? tableView(mine, you) : null,

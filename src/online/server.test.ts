@@ -66,6 +66,15 @@ describe('room server', () => {
     }
     expect(JSON.stringify(a.sent)).not.toContain('bulletChamber');
   });
+  it('the host sets the room size in the lobby, and everyone sees it', async () => {
+    const { connect, say } = await setup();
+    const a = connect(), b = connect();
+    await say(a, { t: 'join', name: 'A' }); await say(a, { t: 'size', size: 2 });
+    expect(a.view().size).toBe(2); expect(a.view().seats).toHaveLength(2);
+    await say(b, { t: 'join', name: 'B' }); await say(b, { t: 'size', size: 8 });
+    expect(b.last('error')?.message).toBe('Only the host can change the room size.');
+    expect(b.view().size).toBe(2);
+  });
   it('a closed connection hands the seat to the computer and a token brings the player back', async () => {
     const { connect, say, room } = await setup();
     const a = connect(), b = connect();

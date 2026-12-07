@@ -6,6 +6,10 @@
 import type { Card } from '../game';
 
 export const MAX_SEATS = 8;
+/** Private rooms choose their size: a single 1v1 table, a four-guest bracket, or the full eight. */
+export const ROOM_SIZES = [2, 4, 8] as const;
+export type RoomSize = typeof ROOM_SIZES[number];
+export const isRoomSize = (n: unknown): n is RoomSize => ROOM_SIZES.includes(n as RoomSize);
 /** Seconds a human gets for each decision online (shorter than story mode, so other players never wait long). */
 export const ONLINE_DECISION_MS = 20000;
 export const ONLINE_TRIGGER_MS = 20000;
@@ -36,6 +40,8 @@ export type QueueServerMessage = { t: 'waiting'; players: number; since: number;
 export type ClientMessage =
   | { t: 'join'; name: string; token?: string }
   | { t: 'start' }
+  /** Host only, in the lobby: how many seats the room has (2, 4 or 8). */
+  | { t: 'size'; size: number }
   | { t: 'act'; action: Action }
   | { t: 'leave' }
   | { t: 'ping' };
@@ -87,8 +93,10 @@ export type RoomStage = 'lobby' | 'playing' | 'finished';
 export type RoomView = {
   code: string;
   stage: RoomStage;
-  /** 1–3: which room of the bracket (8 → 4 → 2 → 1 guests). */
+  /** Which room of the bracket: 1–3 for eight guests (8 → 4 → 2 → 1), 1–2 for four, 1 for a 1v1 room. */
   bracketRoom: number;
+  /** Seats in this room (2, 4 or 8). */
+  size: number;
   you: number;
   seats: SeatView[];
   table: TableView | null;
