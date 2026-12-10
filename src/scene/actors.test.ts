@@ -2,11 +2,12 @@
 import {afterEach,beforeEach,describe,expect,it,vi} from 'vitest';
 import * as THREE from 'three';
 import {CONFIG,type Card,type Round} from '../game';
-import {createActors,type ActorState} from './actors';
+import {createActors,PIP_LAYOUT,type ActorState} from './actors';
 import {CARD_WIDTH,CARD_HEIGHT,DECK_POSITION,GUN_REST,GUN_PICKUP,HOST_SEAT,HOST_HEAD,TABLE_CARD_Y,tableCardPosition,playerPeekDeck} from '../tableLayout';
 import {GRIP_SOCKET,MUZZLE_LOCAL} from './revolver';
 import {stageDurationMs,type CinematicStage} from '../cinematics';
 import {PICKUP_MS} from '../pickup';
+import {SPIN_MS} from '../gunTransfer';
 import {HUMAN} from './poses';
 import {applyNearCameraHiding,restoreNearCameraHiding} from './visibility';
 
@@ -32,7 +33,7 @@ function openingStage(stage:CinematicStage,fraction=.5){const duration=stageDura
 function visible(object:THREE.Object3D){for(let p:THREE.Object3D|null=object;p;p=p.parent)if(!p.visible)return false;return true;}
 
 beforeEach(()=>{
- vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockImplementation(()=>({fillRect(){},strokeRect(){},fillText(){},save(){},restore(){},translate(){},rotate(){},beginPath(){},moveTo(){},lineTo(){},stroke(){}} as unknown as CanvasRenderingContext2D));
+ vi.spyOn(HTMLCanvasElement.prototype,'getContext').mockImplementation(()=>({fillRect(){},strokeRect(){},fillText(){},save(){},restore(){},translate(){},rotate(){},beginPath(){},moveTo(){},lineTo(){},stroke(){},fill(){},arc(){},closePath(){},bezierCurveTo(){}} as unknown as CanvasRenderingContext2D));
  now=0;vi.spyOn(Date,'now').mockImplementation(()=>epoch+now*1000);
  scene=new THREE.Scene();camera=new THREE.PerspectiveCamera(68,16/9,.055,28);camera.position.set(0,1.20,1.05);camera.rotation.x=-.12;scene.add(camera);
  actors=createActors(scene,camera);state={phase:'SHUFFLING',suspense:false,dead:null,shotEffect:null,roundNumber:1,revealed:false};actors.setCards(empty(),false);tick(0);
@@ -191,16 +192,23 @@ describe('one physical revolver and reachable pickup',()=>{
    if(i===0)expect(world(actors.gun).distanceTo(new THREE.Vector3(...GUN_REST))).toBeLessThan(.001);expect(arm.diagnostics.relocateRequired).toBe(false);expect(actors.gun.scale.toArray()).toEqual([1,1,1]);}
   expect(actors.gun.parent).toBe(arm.hand);expect(actors.host.position.toArray()).toEqual([...HOST_SEAT]);
  });
- it('keeps the wrapped grip bound to the wrist, with the same socket and three curling knuckles',()=>{
-  settle();prepareShot('player');advance(1,{phase:'PLAYER_SHOOTING',triggerHeld:true,triggerProgress:1});expect(actors.gun.parent).toBe(actors.skeletons.player.arms.right.hand);
+ it('keeps the wrapped grip bound to the wrist, both hands on the grip with thumbs at the trigger, and three curling knuckles',()=>{
+  settle();prepareShot('player');
+  // Picked up with the normal shooter's grip...
   expect(actors.gun.position.toArray()).toEqual([...GRIP_SOCKET.position]);expect(actors.gun.quaternion.angleTo(new THREE.Quaternion(...GRIP_SOCKET.quaternion))).toBeLessThan(1e-7);
+  advance(1,{phase:'PLAYER_SHOOTING',triggerHeld:true,triggerProgress:1});expect(actors.gun.parent).toBe(actors.skeletons.player.arms.right.hand);
+  // ...then turned round in the hand to face you, with the left hand joining on the grip.
+  expect(actors.gun.userData.playerHold).toMatchObject({k:1,flip:1,twoHands:true});
+  const grip=actors.gun.localToWorld(new THREE.Vector3(-.080,-.057,0));
+  for(const side of ['left','right'] as const)expect(world(actors.skeletons.player.arms[side].hand).distanceTo(grip),side).toBeLessThan(.11);
+  expect(actors.skeletons.player.arms.left.diagnostics.relocateRequired).toBe(false);expect(actors.skeletons.player.arms.right.diagnostics.relocateRequired).toBe(false);
   for(const chain of actors.skeletons.player.arms.right.fingers.slice(1))expect(chain.every(joint=>joint.rotation.x<-.1)).toBe(true);
  });
  it.each([[1280,720],[1440,900],[1920,1080]])('raises the gripped revolver from the felt until the muzzle faces the player in the centre of view in %s×%s',(width,height)=>{
   settle();prepareShot('player');camera.aspect=width/height;camera.updateProjectionMatrix();
   advance(.2,{phase:'PLAYER_SHOOTING',triggerHeld:false,triggerProgress:0});expect(world(actors.gun).y).toBeLessThan(.84);expect(actors.gun.parent).toBe(actors.skeletons.player.arms.right.hand);
   advance(1,{phase:'PLAYER_SHOOTING',triggerHeld:true,triggerProgress:1});
-  const center=new THREE.Box3().setFromObject(actors.gun).getCenter(new THREE.Vector3()).project(camera);expect(Math.abs(center.x)).toBeLessThan(.25);expect(Math.abs(center.y)).toBeLessThan(.35);
+  const center=actors.gun.localToWorld(new THREE.Vector3(...MUZZLE_LOCAL)).project(camera);expect(Math.abs(center.x)).toBeLessThan(.25);expect(Math.abs(center.y)).toBeLessThan(.35);
   const direction=new THREE.Vector3(1,0,0).transformDirection(actors.gun.matrixWorld).transformDirection(camera.matrixWorldInverse);expect(direction.z).toBeGreaterThan(.9);
   expect(actors.gun.userData.muzzleError).toBeLessThan(.015);expect(actors.gun.scale.toArray()).toEqual([1,1,1]);expect(actors.gun.parent).toBe(actors.skeletons.player.arms.right.hand);
  });
@@ -211,7 +219,7 @@ describe('one physical revolver and reachable pickup',()=>{
  });
  it('cocks and squeezes progressively while spinning the same cylinder without rescaling the gun',()=>{
   settle();prepareShot('player');tick(.02,{phase:'PLAYER_SHOOTING',triggerHeld:true,triggerProgress:.2});const first=actors.hammer.rotation.z;tick(.02,{triggerProgress:.9});expect(Math.abs(actors.hammer.rotation.z-first)).toBeGreaterThan(.1);
-  tick(.02,{spinning:'player',spinSerial:1,triggerProgress:0});advance(.5);expect(Math.abs(actors.cylinder.rotation.x)).toBeGreaterThan(Math.PI);tick(.02,{spinning:null});advance(.3);expect(actors.cylinder.rotation.x).toBeCloseTo(0);expect(actors.gun.scale.toArray()).toEqual([1,1,1]);
+  tick(.02,{spinning:'player',spinSerial:1,triggerProgress:0});advance(SPIN_MS/1000*.75);expect(Math.abs(actors.cylinder.rotation.x)).toBeGreaterThan(Math.PI);tick(.02,{spinning:null});advance(.3);expect(actors.cylinder.rotation.x).toBeCloseTo(0);expect(actors.gun.scale.toArray()).toEqual([1,1,1]);
  });
  it('keeps the captive muzzle touching the temple with fixed bones and returns after an empty click',()=>{
   settle();beginAiWindup();expect(actors.gun.parent).toBe(actors.rightHand);expect(muzzle().distanceTo(new THREE.Vector3(...actors.gun.userData.temple))).toBeLessThan(.015);
@@ -327,6 +335,20 @@ it('keeps the captive upright during its direct grab: small lean, head always ab
  for(let i=0;i<=30;i++){tick(i===0?0:PICKUP_MS/30000,{phase:'AI_SHOOTING',gunTransfer:{stage:'to-shooter',side:'ai',owner:'ai',startedAt:started,duration:PICKUP_MS}});
   expect(Math.abs(rig.spine.rotation.x)).toBeLessThan(.25);expect(world(rig.head).y).toBeGreaterThan(world(rig.arms.right.shoulder).y+.15);}
 });
+it.each(['player','ai'] as const)('spins the cylinder by hand for the %s: raise side-on, free hand swipes the cylinder, then the revolver returns',side=>{
+ settle();
+ if(side==='player'){prepareShot('player');advance(1.2,{phase:'PLAYER_SHOOTING',triggerProgress:0});expect(actors.gun.userData.playerHold.k).toBe(1);}else beginAiWindup();
+ const phase=side==='player'?'PLAYER_SHOOTING':'AI_SHOOTING',rig=side==='player'?actors.skeletons.player:actors.skeletons.captive;
+ const before=actors.cylinder.rotation.x,startGun=world(actors.gun);
+ tick(0,{phase,spinning:side,spinSerial:7,triggerProgress:0,aiShotStartedAt:null});
+ const spinClock=now;const step=(t:number)=>advance(spinClock+t*SPIN_MS/1000-now);
+ step(.36);expect(actors.gun.userData.spinStage).toBe('reach');expect(actors.gun.userData.craneOpen,'cylinder swung out on its crane').toBeGreaterThan(.9);expect(actors.cylinder.rotation.x).toBeCloseTo(before,5);
+ step(.48);expect(actors.gun.userData.spinStage).toBe('swipe');
+ const hand=world(rig.arms.left.hand),cylinder=world(actors.cylinder);expect(hand.distanceTo(cylinder),'free hand on the cylinder').toBeLessThan(.16);
+ expect(rig.arms.left.diagnostics.relocateRequired).toBe(false);
+ step(.70);expect(Math.abs(actors.cylinder.rotation.x-before)).toBeGreaterThan(Math.PI);expect(actors.gun.userData.craneOpen,'flicked shut').toBe(0);expect(actors.gun.parent).toBe(rig.arms.right.hand);
+ step(1);expect(actors.gun.userData.spinStage).toBe('return');expect(world(actors.gun).distanceTo(startGun)).toBeLessThan(.02);
+});
 it('assigns walking and restraint cutting to reachable guards while the Host remains seated',()=>{
  for(const stage of ['guard-approach','opponent-unhood','cut-opponent','cut-player','guard-exit'] as const){openingStage(stage,.8);expect(actors.host.position.toArray()).toEqual([...HOST_SEAT]);if(stage.startsWith('cut-')){expect(actors.cutter.parent).toBe(actors.guards[0].rig.arms.right.hand);expect(actors.guards[0].rig.arms.right.diagnostics.relocateRequired,stage+': '+JSON.stringify(actors.guards[0].rig.arms.right.diagnostics)).toBe(false);}}
 });
@@ -335,4 +357,32 @@ it('makes PEEK windows readable through card/deck glances and visibly returns be
  settle();const away={away:true,returning:false,amount:1,direction:1};advance(.6,{roomNumber:2,attention:{host:away,captive:away,window:true}});
  expect(new THREE.Vector3(...actors.host.userData.gazeTarget).distanceTo(world(actors.deck))).toBeLessThan(.002);expect(new THREE.Vector3(...actors.captive.userData.gazeTarget).distanceTo(world(actors.aiHeldRig))).toBeLessThan(.015);
  advance(.3,{attention:{host:{...away,returning:true},captive:{...away,returning:true},window:true}});expect(actors.host.userData.gazeTarget).toEqual(world(camera).toArray());expect(actors.captive.userData.gazeTarget).toEqual(world(camera).toArray());
+});
+
+describe('the Host watching you',()=>{
+ it('turns slowly onto you, then leans in and tilts its head the longer you hesitate',()=>{
+  settle();
+  advance(1,{phase:'PLAYER_DECISION'});
+  expect(actors.host.userData.watching).toMatchObject({hesitation:0,slowTurn:true});
+  const tilt0=actors.hostHead.rotation.z;
+  advance(12,{phase:'PLAYER_DECISION'});
+  expect(actors.host.userData.watching.hesitation).toBe(1);
+  expect(actors.host.userData.watching.lean).toBeGreaterThan(.5);
+  expect(actors.hostHead.rotation.z-tilt0).toBeGreaterThan(.15);
+  advance(.5,{phase:'REVEAL'});
+  expect(actors.host.userData.watching.hesitation).toBe(0);
+ });
+});
+
+describe('card faces',()=>{
+  it('prints as many pips as the rank, symmetric top to bottom',()=>{
+    for(const rank of ['2','3','4','5','6','7','8','9','10']){
+      const pips=PIP_LAYOUT[rank];expect(pips).toHaveLength(Number(rank));
+      const keys=new Set(pips.map(([c,r])=>`${c},${r.toFixed(3)}`));expect(keys.size).toBe(pips.length);
+      for(const [c,r] of pips){expect([-1,0,1]).toContain(c);expect(r).toBeGreaterThanOrEqual(0);expect(r).toBeLessThanOrEqual(1);}
+    }
+    expect(PIP_LAYOUT.A).toHaveLength(1);
+    // Rows 0..1 on the left/right columns mirror each other, like a printed deck.
+    for(const rank of ['4','6','8','9','10']){const side=PIP_LAYOUT[rank].filter(([c])=>c!==0).map(([,r])=>r).sort();expect(side.map(r=>+(1-r).toFixed(4)).sort()).toEqual(side.map(r=>+r.toFixed(4)));}
+  });
 });

@@ -1,0 +1,25 @@
+# LAST HAND room server. Deploy from this folder: npx wrangler deploy
+name = "last-hand-server"
+main = "src/worker.ts"
+compatibility_date = "2025-09-01"
+
+[[durable_objects.bindings]]
+name = "ROOMS"
+class_name = "LastHandRoom"
+
+[[durable_objects.bindings]]
+name = "MATCHMAKER"
+class_name = "Matchmaker"
+
+# The free plan needs SQLite-backed Durable Objects.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["LastHandRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["Matchmaker"]
+
+[vars]
+# Sites allowed to open rooms: the game on Cloudflare Pages (and its preview links), the old Netlify sites, local development.
+ALLOWED_ORIGINS = "https://last-hand*.pages.dev,https://*.last-hand*.pages.dev,https://dulcet-zuccutto-df56d7.netlify.app,https://poetic-alfajores-084ea6.netlify.app,http://localhost:5173,http://127.0.0.1:5173"

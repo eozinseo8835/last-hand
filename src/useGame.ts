@@ -1,4 +1,6 @@
-import { GUN_SLIDE_MS, GUN_SET_DOWN_MS, type GunTransfer } from './gunTransfer';
+import {DialogueMemory,openingWords,readingHold,type TextSpeed} from './readability';
+import type {Reaction,ReactionKind} from './reactions';
+import { GUN_SLIDE_MS, GUN_SET_DOWN_MS, SPIN_MS, SPIN_SWIPE_MS, type GunTransfer } from './gunTransfer';
 import { attentionAt, canOpponentPeek, planAttention, type Attention, type AttentionPlan } from './attention';
 import { approachStress, stressTarget } from './bodyLanguage';
 import { useEffect, useRef, useState } from 'react';
@@ -11,16 +13,18 @@ import { chooseRoundEvent, cosmeticRandom, freshAbilities } from './tension';
 import type { AbilityState, EventPlan, OpponentTell, RoundEvent, Side } from './tension';
 import { HOST, OPPONENTS, feedKillsForRound, feedsForRoom, finishRunStats, freshRunStats, opponentAction, opponentBreakdownCategory, opponentOpeningCategory, opponentTell, recordAbility, recordHand } from './campaign';
 import type { RoomNumber, RunStats } from './campaign';
-import { FINAL_HOST_LINE, OPENING_LINES, ROOM_ARRIVAL, SHORT_INTRO, chooseBeggingLine, chooseExchange, chooseHostLine, chooseOpponentLine, shouldExchange } from './campaignDialogue';
+import { HOST_DIALOGUE,OPPONENT_DIALOGUE,NERVOUS_BEGGING,FINAL_HOST_LINE, OPENING_LINES, ROOM_ARRIVAL, SHORT_INTRO, chooseExchange, chooseHostLine, shouldExchange } from './campaignDialogue';
 import type { HostCategory, SpeechLine } from './campaignDialogue';
 import { createVoicePlan } from './voice';
-import { OPENING_STAGES, TRANSFER_STAGES, stageDurationMs, tiesForStage, type CinematicMode, type CinematicStage, type CinematicState } from './cinematics';
+import { ARRIVAL_STORY, MASK_LINE, MASK_MS, PAYOUT_MS } from './storyBeats';
+import { OPENING_STAGES, PROLOGUE_FILM_MS, PROLOGUE_FLASHBACK_MS, TRANSFER_STAGES, stageDurationMs, tiesForStage, type CinematicMode, type CinematicStage, type CinematicState } from './cinematics';
 import { DISTANT_SHOT_GAP_MS, createAmbientEvent, nextAmbientDelay, type AmbientEvent, type DistantShot } from './roomLife';
 
 export type Session = {
   phase: GamePhase; round: Round | null; roundNumber: number; folds: number;
   roomNumber: RoomNumber; guestsRemaining: number; feedDeaths: number[]; feedDeathSerial: number;
   speech: SpeechLine | null; speechQueue: SpeechLine[];
+  dialogueLog:Array<SpeechLine & {name:string}>;reaction:Reaction|null;
   introIndex: number; introShort: boolean; storyStage: string; stats: RunStats;
   revolver: Revolver; dialogue: string; dialogueCategory: DialogueCategory; dialogueDanger: boolean;
   dialogueChambersFired: number; revealed: boolean; result: HandWinner | null;
@@ -35,13 +39,15 @@ export type Session = {
   distantShot: DistantShot | null; ambientEvent: AmbientEvent | null; shotId: string | null;
   aiShotStartedAt: number | null; aiShotDurationMs: number | null;
   attention: Attention; peekStartedAt: number | null; caught: 'host' | 'captive' | 'ai' | null;
-  triggerDeadline: number | null; triggerRemainingMs: number | null; forceShotAt: number | null;
+  triggerDeadline: number | null; triggerRemainingMs: number | null; forceShotAt: number | null; forceTarget: Side | null;
+  /** When the current HIT / STAND decision runs out (null outside a decision or while paused). */
+  decisionDeadline: number | null; decisionPausedMs: number | null;
   stress: number; lossStreak: number; gunTransfer: GunTransfer | null;
 };
 const initial = (): Session => ({
   phase: 'START', round: null, roundNumber: 0, folds: CONFIG.MAX_FOLDS,
   roomNumber: 1, guestsRemaining: 8, feedDeaths: [], feedDeathSerial: 0,
-  speech: null, speechQueue: [], introIndex: 0, introShort: false, storyStage: 'table', stats: freshRunStats(),
+  speech: null, speechQueue: [],dialogueLog:[],reaction:null, introIndex: 0, introShort: false, storyStage: 'table', stats: freshRunStats(),
   revolver: createRevolver(), dialogue: chooseDialogue('intro'), dialogueCategory: 'intro', dialogueDanger: false,
   dialogueChambersFired: 0, revealed: false, result: null,
   message: '', suspense: false, awaitingTrigger: false, hasHit: false, dead: null, shotEffect: null,
@@ -50,7 +56,8 @@ const initial = (): Session => ({
   cinematic: null, tiesCut: { player: true, ai: true }, distantShot: null, ambientEvent: null, shotId: null,
   aiShotStartedAt: null, aiShotDurationMs: null,
   attention: attentionAt(null, Date.now()), peekStartedAt: null, caught: null,
-  triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, stress: .22, lossStreak: 0, gunTransfer: null,
+  triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, forceTarget: null, stress: .22, lossStreak: 0, gunTransfer: null,
+  decisionDeadline: null, decisionPausedMs: null,
 });
 type Timer = ReturnType<typeof setTimeout>;
 type SpeechEntry = { line: SpeechLine; reactive: boolean };
@@ -58,9 +65,11 @@ type PendingDeath = { id: string; room: RoomNumber; table: number; announce: boo
 let engineInstances = 0;
 
 /** The state machine owns gameplay and cancelable time; the scene only presents its public state. */
-export function useGame() {
+export function useGame(textSpeed:TextSpeed='Normal') {
   const [game, setGame] = useState<Session>(initial);
   const [instanceId] = useState(() => `${Date.now()}:${++engineInstances}`);
+  const currentTextSpeed=useRef(textSpeed);currentTextSpeed.current=textSpeed;
+  const dialogueMemory=useRef(new DialogueMemory()),typedAt=useRef(0),reactionSerial=useRef(0),lastSpokenOpening=useRef('');
   const current = useRef(game), mounted = useRef(true);
   const timers = useRef(new Set<Timer>()), holdTimers = useRef(new Set<Timer>()), drainTimers = useRef(new Set<Timer>());
   const eventStart = useRef<Timer | null>(null), eventEnd = useRef<Timer | null>(null), impatient = useRef<Timer | null>(null);
@@ -73,7 +82,8 @@ export function useGame() {
   const lastDistantAt = useRef(-Infinity), localShotUntil = useRef(0), ambientDueAt = useRef(Infinity);
   const attentionPlan = useRef<AttentionPlan | null>(null), opponentInView = useRef(true);
   const localPending = useRef<Timer|null>(null);
-  const penaltyShot = useRef(false), timeoutTimers = useRef(new Set<Timer>()), gunTimers = useRef(new Set<Timer>());
+  const aiDeadline = useRef<number | null>(null);
+  const penaltyShot = useRef(false), timeoutTimers = useRef(new Set<Timer>()), gunTimers = useRef(new Set<Timer>()), decisionTimers = useRef(new Set<Timer>()), decisionPaused = useRef(false);
   const stressClock = useRef(Date.now()), loudAt = useRef(-Infinity), reliefAt = useRef(-Infinity);
   const seenLoud = useRef(new Set<string>()), glanced = useRef(false);
   const openingSeen = useRef(false), completedRounds = useRef(new Set<string>()), recordedHands = useRef(new Set<string>());
@@ -89,6 +99,7 @@ export function useGame() {
       ambientDueAt.current = Infinity; cancel(ambientTimer.current); ambientTimer.current = null;
     }
     if (phase !== 'PLAYER_DECISION' && phase !== 'PLAYER_PEEKING') {
+      if (current.current.decisionDeadline !== null || current.current.decisionPausedMs !== null) { clearGroup(decisionTimers.current); patch.decisionDeadline = null; patch.decisionPausedMs = null; }
       cancel(eventStart.current); cancel(eventEnd.current);
       eventStart.current = eventEnd.current = null;
       patch.event = null;
@@ -178,7 +189,7 @@ export function useGame() {
   function beginPlayerShot(message: string) {
     clearGroup(timeoutTimers.current);
     update({ phase: 'PLAYER_SHOOTING', awaitingTrigger: false, triggerHeld: false, triggerProgress: 0,
-      triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, message });
+      triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, forceTarget: null, message });
     slideGun('player', 'to-shooter', () => {
       if (current.current.phase === 'PLAYER_SHOOTING') startTriggerCountdown(message);
     });
@@ -202,7 +213,7 @@ export function useGame() {
     const state = current.current;
     if (state.phase !== 'PLAYER_SHOOTING' || !state.awaitingTrigger || state.triggerDeadline === null || Date.now() < state.triggerDeadline) return;
     clearGroup(holdTimers.current); clearGroup(drainTimers.current); clearGroup(timeoutTimers.current);
-    update({ phase: 'HOST_FORCE_SHOT', forceShotAt: Date.now(), awaitingTrigger: false, suspense: true,
+    update({ phase: 'HOST_FORCE_SHOT', forceShotAt: Date.now(), forceTarget: 'player', awaitingTrigger: false, suspense: true,
       spinning: null, triggerHeld: false, triggerProgress: 0, triggerRemainingMs: 0,
       stats: { ...state.stats, forcedShots: state.stats.forcedShots + 1 }, message: 'The Host will complete the procedure.' });
     hostSay('forced_shot', 'Your time has elapsed.', true);
@@ -211,19 +222,70 @@ export function useGame() {
     later(() => { if (current.current.phase === 'HOST_FORCE_SHOT') resolveShot('player'); }, 4200, timeoutTimers.current);
   }
 
+  /** The captive took too long: the Host interrupts, takes the revolver back and completes the captive's pull. */
+  function forceAiShot(deadline: number) {
+    const state = current.current;
+    if (state.phase !== 'AI_SHOOTING' || aiDeadline.current !== deadline || state.dead) return;
+    clearGroup(timeoutTimers.current); clearGroup(gunTimers.current); speechIdle.current = null;
+    update({ phase: 'HOST_FORCE_SHOT', forceShotAt: Date.now(), forceTarget: 'ai', suspense: true, spinning: null, gunTransfer: null,
+      aiShotStartedAt: null, aiShotDurationMs: null, message: 'The Host will complete the procedure.' });
+    if (current.current.speech?.speaker === 'captive') finishSpeech();
+    hostSay('forced_shot', 'Time.', true);
+    later(() => { if (current.current.phase === 'HOST_FORCE_SHOT') tableAudio.playContact('metal',1); }, 2200, timeoutTimers.current);
+    later(() => { if (current.current.phase === 'HOST_FORCE_SHOT') tableAudio.play('hammer'); }, 2800, timeoutTimers.current);
+    later(() => { if (current.current.phase === 'HOST_FORCE_SHOT') resolveShot('ai'); }, 4200, timeoutTimers.current);
+  }
+  function startAiDeadline() {
+    const deadline = Date.now() + CONFIG.AI_TRIGGER_TIMEOUT_MS; aiDeadline.current = deadline;
+    later(() => forceAiShot(deadline), CONFIG.AI_TRIGGER_TIMEOUT_MS, timeoutTimers.current);
+  }
+
   function voiceFired(room: RoomNumber, fired: number) {
     return fired + 1 >= OPPONENTS[room].breakdownStart ? fired : 0;
   }
+  function contextualText(text:string){
+    const state=current.current;
+    if(text.includes('{playerTotal}')&&!state.revealed)return '';
+    return text.replaceAll('{pulls}',String(Math.max(0,state.revolver.currentChamber-1)))
+      .replaceAll('{folds}',String(state.folds)).replaceAll('{playerTotal}',String(state.round?handTotal(state.round.player):0))
+      .replaceAll('{upcard}',state.round?.ai[0]?.rank??'card');
+  }
+  function selectText(pool:readonly string[]){
+    const available=pool.map(contextualText).filter(t=>dialogueMemory.current.available(t));
+    return available.length?available[Math.min(available.length-1,Math.floor(cosmeticRandom()*available.length))]:'';
+  }
   function line(speaker: 'host' | 'captive', category: HostCategory | DialogueCategory, text: string): SpeechLine {
     const fired = Math.max(0, current.current.revolver.currentChamber - 1);
-    return { id: ++speechId.current, speaker, category, text,
+    let candidate=contextualText(text);
+    if(!dialogueMemory.current.available(candidate))candidate=selectText(speaker==='host'?HOST_DIALOGUE[category as HostCategory]??[]:OPPONENT_DIALOGUE[current.current.roomNumber][category as DialogueCategory]??[]);
+    if(candidate)dialogueMemory.current.reserve(candidate);
+    return { id: ++speechId.current, speaker, category, text:candidate,
       danger: speaker === 'captive' && current.current.revolver.currentChamber >= CONFIG.DANGER_CHAMBER,
       chambersFired: speaker === 'host' ? 0 : voiceFired(current.current.roomNumber, fired) };
   }
   function publishSpeech(next: SpeechLine | null) {
-    update({ speech: next, ...(next ? { dialogue: next.text,
-      dialogueCategory: next.speaker === 'captive' ? next.category as DialogueCategory : 'intro',
-      dialogueDanger: next.danger, dialogueChambersFired: next.chambersFired } : {}) });
+    if(next&&!next.text)return;
+    if(next&&openingWords(next.text)===lastSpokenOpening.current){const pool=next.speaker==='host'?HOST_DIALOGUE[next.category as HostCategory]:OPPONENT_DIALOGUE[current.current.roomNumber][next.category as DialogueCategory];const replacement=selectText((pool??[]).filter(text=>openingWords(contextualText(text))!==lastSpokenOpening.current));if(replacement){dialogueMemory.current.reserve(replacement);next={...next,text:replacement};}else return;}
+    if(next)lastSpokenOpening.current=openingWords(next.text);
+    const speech=next?{...next,textSpeed:currentTextSpeed.current}:null;
+    update({ speech, ...(speech ? { dialogue: speech.text,
+      dialogueCategory: speech.speaker === 'captive' ? speech.category as DialogueCategory : 'intro',
+      dialogueDanger: speech.danger, dialogueChambersFired: speech.chambersFired,
+      dialogueLog:[...current.current.dialogueLog,{...speech,name:speech.speaker==='host'?HOST.name:OPPONENTS[current.current.roomNumber].name}].slice(-20) } : {}) });
+    if(speech){const profile=speech.speaker==='host'?HOST.voice:OPPONENTS[current.current.roomNumber].voice;
+      const plan=createVoicePlan(speech.text,speech.category,speech.danger,speech.chambersFired,profile,speech.textSpeed);
+      typedAt.current=Date.now()+plan.duration;scheduleReadingEnd(speech);
+    }
+  }
+  function scheduleReadingEnd(speech:SpeechLine){
+    cancel(speechTimer.current);speechTimer.current=null;
+    if(current.current.phase==='OPENING'&&current.current.storyStage==='rules')return;
+    speechTimer.current=later(()=>{speechTimer.current=null;if(current.current.speech?.id===speech.id)finishSpeech();},Math.max(0,typedAt.current-Date.now())+readingHold(speech.text));
+  }
+  function finishTyping(skipped:boolean){const speech=current.current.speech;if(!speech)return;if(skipped)typedAt.current=Date.now();scheduleReadingEnd(speech);}
+  function react(kind:ReactionKind,duration=1500){
+    const state=current.current;if(state.dead||state.suspense||state.gunTransfer||['AI_SHOOTING','PLAYER_SHOOTING','HOST_FORCE_SHOT'].includes(state.phase))return;
+    update({reaction:{id:++reactionSerial.current,kind,room:state.roomNumber,startedAt:Date.now(),duration}});
   }
   function maybeSpeechIdle() {
     if (!current.current.speech && !speechEntries.current.length && speechGap.current === null) speechIdle.current?.();
@@ -233,17 +295,12 @@ export function useGame() {
     const entry = speechEntries.current.shift();
     update({ speechQueue: speechEntries.current.map(item => item.line) });
     if (!entry) { maybeSpeechIdle(); return; }
-    publishSpeech(entry.line);
-    const profile = entry.line.speaker === 'host' ? HOST.voice : OPPONENTS[current.current.roomNumber].voice;
-    const plan = createVoicePlan(entry.line.text, entry.line.category, entry.line.danger, entry.line.chambersFired, profile);
-    speechTimer.current = later(() => {
-      speechTimer.current = null;
-      if (current.current.speech?.id === entry.line.id) finishSpeech();
-    }, plan.duration + 500);
+    publishSpeech(entry.line);if(!current.current.speech)pumpSpeech();
   }
+
   function enqueue(entries: SpeechEntry[], replaceReactive = false) {
     if (replaceReactive) speechEntries.current = speechEntries.current.filter(entry => !entry.reactive);
-    speechEntries.current.push(...entries);
+    speechEntries.current.push(...entries.filter(entry=>entry.line.text));
     update({ speechQueue: speechEntries.current.map(entry => entry.line) });
     pumpSpeech();
   }
@@ -261,22 +318,19 @@ export function useGame() {
     tableAudio.stopVoice(); publishSpeech(null); update({ speechQueue: [] });
   }
   function hostSay(category: HostCategory, text?: string, urgent = false) {
-    const next = line('host', category, text ?? chooseHostLine(category, current.current.dialogue));
-    if (urgent) {
-      cancel(speechTimer.current); cancel(speechGap.current); speechTimer.current = null;
-      tableAudio.stopVoice(); publishSpeech(null);
-      speechEntries.current = [{ line: next, reactive: false }, ...speechEntries.current.filter(entry => !entry.reactive && entry.line.category !== 'waiting_for_trigger')];
-      update({ speechQueue: speechEntries.current.map(entry => entry.line) });
-      speechGap.current = later(() => { speechGap.current = null; pumpSpeech(); }, 100);
-    } else enqueue([{ line: next, reactive: false }]);
+    const next = line('host', category, text ?? selectText(HOST_DIALOGUE[category]));
+    if(!next.text)return;
+    if(urgent){speechEntries.current=[{line:next,reactive:false},...speechEntries.current.filter(entry=>!entry.reactive&&entry.line.category!=='waiting_for_trigger')];update({speechQueue:speechEntries.current.map(entry=>entry.line)});pumpSpeech();}
+    else enqueue([{line:next,reactive:false}]);
   }
   function say(requested: DialogueCategory, preserve = false) {
     const fired = Math.max(0, current.current.revolver.currentChamber - 1);
-    const category = ['opp_caught_player','caught_by_player','glance_away','distant_shot'].includes(requested) ? requested : opponentBreakdownCategory(current.current.roomNumber, requested, fired);
+    const category = ['opp_caught_player','caught_by_player','glance_away','distant_shot','player_loses_hand'].includes(requested) ? requested : opponentBreakdownCategory(current.current.roomNumber, requested, fired);
     const begging = current.current.roomNumber === 1 && requested === 'ai_loses_hand' && category === requested && cosmeticRandom() < .4;
-    const text = begging ? chooseBeggingLine(current.current.dialogue) : chooseOpponentLine(current.current.roomNumber, category, current.current.dialogue);
-    enqueue([{ line: line('captive', category, text), reactive: !preserve }], true);
+    const text=selectText(begging?NERVOUS_BEGGING:OPPONENT_DIALOGUE[current.current.roomNumber][category]);
+    if(text)enqueue([{line:line('captive',category,text),reactive:!preserve}],true);
   }
+
   function distantIsSafe() {
     const state = current.current;
     if (state.suspense || Date.now() < localShotUntil.current) return false;
@@ -350,7 +404,7 @@ export function useGame() {
   }
   function openingLines() {
     const mode = current.current.cinematic?.mode;
-    return mode === 'arrival' ? [ROOM_ARRIVAL[current.current.roomNumber]] : current.current.introShort ? [SHORT_INTRO] : OPENING_LINES;
+    return mode === 'arrival' ? [ROOM_ARRIVAL[current.current.roomNumber], ...ARRIVAL_STORY[current.current.roomNumber]] : current.current.introShort ? [SHORT_INTRO] : OPENING_LINES;
   }
   function showOpeningLine(index: number) {
     const mode = current.current.cinematic?.mode ?? (current.current.introShort ? 'short' : 'full');
@@ -361,6 +415,14 @@ export function useGame() {
     const cinematic: CinematicState = { stage, startedAt: Date.now(), mode };
     update({ phase: 'OPENING', storyStage: stage, cinematic, tiesCut: tiesForStage(cinematic) });
     const duration = stageDurationMs(stage);
+    if (stage === 'prologue') {
+      // The blackout: a hood pulled tight and a body dragged, then the film; boots approach near its end.
+      later(() => tableAudio.playStory('hood-cinch'), PROLOGUE_FLASHBACK_MS - 2200, storyTimers.current);
+      later(() => tableAudio.playStory('drag'), PROLOGUE_FLASHBACK_MS - 1200, storyTimers.current);
+      later(() => tableAudio.playStory('boots'), PROLOGUE_FLASHBACK_MS + PROLOGUE_FILM_MS * .74, storyTimers.current);
+      later(() => runOpeningStage('hooded', mode), duration, storyTimers.current);
+      return;
+    }
     if (stage === 'hooded') { tableAudio.setHooded(true); tableAudio.playStory('hood'); tableAudio.playStory('sob'); }
     if (stage === 'door-open') tableAudio.playStory('door-creak');
     if (stage === 'guard-approach' || stage === 'guard-exit') tableAudio.playStory('boots');
@@ -375,8 +437,7 @@ export function useGame() {
     if (stage === 'cut-opponent') {
       const speech = line('host', 'cut_ties', chooseHostLine('cut_ties', current.current.dialogue));
       publishSpeech(speech);
-      const plan = createVoicePlan(speech.text, speech.category, false, 0, HOST.voice);
-      speechTimer.current = later(() => { speechTimer.current = null; if (current.current.speech?.id === speech.id) finishSpeech(); }, plan.duration + 500);
+
     }
     if (stage === 'cut-opponent' || stage === 'cut-player') later(() => tableAudio.playStory('snip'), duration * .94, storyTimers.current);
     if (stage === 'complete') {
@@ -393,8 +454,14 @@ export function useGame() {
     tableAudio.stopVoice(); publishSpeech(null);
     speechGap.current = later(() => {
       speechGap.current = null;
-      if (next >= openingLines().length) runOpeningStage('cut-opponent', mode); else showOpeningLine(next);
+      if (next >= openingLines().length) runOpeningStage('complete', mode); else showOpeningLine(next);
     }, 100);
+  }
+  /** Skip only the establishing film; the hood, the guard and the rules still play. */
+  function skipPrologue() {
+    if (current.current.phase !== 'OPENING' || current.current.storyStage !== 'prologue') return;
+    clearGroup(storyTimers.current);
+    runOpeningStage('hooded', 'full');
   }
   function skipOpening() {
     if (current.current.phase !== 'OPENING') return;
@@ -403,19 +470,20 @@ export function useGame() {
     speechGap.current = later(() => { speechGap.current = null; pumpSpeech(); }, 100);
     nextRound();
   }
-  function beginMatch(roomNumber: RoomNumber, arrival: boolean) {
+  function beginMatch(roomNumber: RoomNumber, arrival: boolean, prologue = false) {
     clearGroup(holdTimers.current); clearGroup(drainTimers.current);
     cancel(impatient.current); impatient.current = null;
     const state = current.current;
     attentionPlan.current = null; clearGroup(timeoutTimers.current); clearGroup(gunTimers.current);
-    update({ gunTransfer: null, roomNumber, stress: OPPONENTS[roomNumber].behavior.baseStress, lossStreak: 0, triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, peekStartedAt: null, caught: null, round: null, roundNumber: 0, folds: CONFIG.MAX_FOLDS,
+    update({ gunTransfer: null, roomNumber, stress: OPPONENTS[roomNumber].behavior.baseStress, lossStreak: 0, triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, forceTarget: null, peekStartedAt: null, caught: null, round: null, roundNumber: 0, folds: CONFIG.MAX_FOLDS,
       revolver: roomNumber === 1 && state.stats.roundsPlayed === 0 ? state.revolver : createRevolver(),
       abilities: freshAbilities(), tell: null, feedDeaths: [], revealed: false, result: null,
       suspense: false, awaitingTrigger: false, hasHit: false, dead: null, shotEffect: null, shotId: null,
       triggerHeld: false, triggerProgress: 0, spinning: null, peekActor: null, peekedCard: null,
       distantShot: null, ambientEvent: null, aiShotStartedAt: null, aiShotDurationMs: null,
       phase: 'OPENING', tiesCut: { player: false, ai: false } });
-    runOpeningStage('hooded', arrival ? 'arrival' : state.introShort ? 'short' : 'full');
+    const mode = arrival ? 'arrival' : state.introShort ? 'short' : 'full';
+    runOpeningStage(prologue && mode === 'full' ? 'prologue' : 'hooded', mode);
   }
   function runTransferStage(index: number, leavingRoom: RoomNumber) {
     const stage = TRANSFER_STAGES[index];
@@ -460,7 +528,9 @@ export function useGame() {
         later(() => { update({ storyStage: 'stairs' }); hostSay('ending_win', FINAL_HOST_LINE); }, 1800, storyTimers.current);
         later(() => update({ storyStage: 'viewers' }), 5800, storyTimers.current);
         later(() => update({ storyStage: 'title' }), 7300, storyTimers.current);
-        later(finishRun, 9100, storyTimers.current);
+        // The twist: the audience has voted, and the survivor is offered the Host's mask for next season.
+        later(() => { update({ storyStage: 'mask' }); hostSay('ending_win', MASK_LINE); }, 9100, storyTimers.current);
+        later(finishRun, 9100 + MASK_MS, storyTimers.current);
       };
       maybeSpeechIdle();
     };
@@ -470,11 +540,35 @@ export function useGame() {
     update({ phase: 'ENDING_DEATH', storyStage: 'fall' });
     later(() => { update({ storyStage: 'monitor' }); hostSay('ending_death'); }, 2400, storyTimers.current);
     later(() => update({ storyStage: 'no-signal' }), 4600, storyTimers.current);
-    later(finishRun, 6100, storyTimers.current);
+    // The broadcast settles its bets before the end screen.
+    later(() => update({ storyStage: 'payout' }), 6100, storyTimers.current);
+    later(finishRun, 6100 + PAYOUT_MS, storyTimers.current);
+  }
+  /** Arms the decision clock: a warning with ten seconds left, then the Host makes you face the chamber. */
+  function armDecisionClock(remaining: number) {
+    clearGroup(decisionTimers.current);
+    const deadline = Date.now() + remaining;
+    update({ decisionDeadline: deadline, decisionPausedMs: null });
+    if (remaining > CONFIG.DECISION_WARNING_MS) later(() => {
+      if (current.current.decisionDeadline === deadline && current.current.phase === 'PLAYER_DECISION') hostSay('trigger_warning', 'Ten seconds.', true);
+    }, remaining - CONFIG.DECISION_WARNING_MS, decisionTimers.current);
+    const expire = () => {
+      const state = current.current;
+      if (state.decisionDeadline !== deadline) return;
+      // A PEEK in progress finishes first; the clock is enforced the moment the player is back at the decision.
+      if (state.phase === 'PLAYER_PEEKING') { later(expire, 100, decisionTimers.current); return; }
+      if (state.phase !== 'PLAYER_DECISION') return;
+      update({ decisionDeadline: null, stats: { ...state.stats, forcedShots: state.stats.forcedShots + 1 } });
+      hostSay('forced_shot', 'You took too long.', true);
+      penaltyShot.current = true; beginPlayerShot('TIME — face the chamber.');
+    };
+    later(expire, remaining, decisionTimers.current);
   }
   function enterDecision(message: string) {
     if (!attentionPlan.current) attentionPlan.current = planAttention(Date.now());
     update({ phase: 'PLAYER_DECISION', message });
+    if (decisionPaused.current) update({ decisionDeadline: null, decisionPausedMs: CONFIG.DECISION_TIMEOUT_MS });
+    else armDecisionClock(CONFIG.DECISION_TIMEOUT_MS);
     if (!pendingEvent.current || eventUsed.current || eventStart.current !== null) return;
     const roundNumber = current.current.roundNumber;
     eventStart.current = later(() => {
@@ -501,7 +595,7 @@ export function useGame() {
       phase: 'SHUFFLING', revealed: false, result: null, message: 'The Host shuffles.',
       suspense: false, awaitingTrigger: false, hasHit: false, shotEffect: null, shotId: null, aiShotStartedAt: null, aiShotDurationMs: null,
       triggerHeld: false, triggerProgress: 0, spinning: null, peekActor: null, peekedCard: null,
-      triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, peekStartedAt: null, caught: null,
+      triggerDeadline: null, triggerRemainingMs: null, forceShotAt: null, forceTarget: null, peekStartedAt: null, caught: null,
       gunTransfer: null, storyStage: 'table', tell: opponentTell(current.current.roomNumber, handTotal(opening.ai)),
       stats: { ...current.current.stats, roundsPlayed: current.current.stats.roundsPlayed + 1 } });
     hostSay('deal');
@@ -532,18 +626,20 @@ export function useGame() {
     update({ phase: 'SWEEPING', suspense: false, awaitingTrigger: false, triggerHeld: false, triggerProgress: 0, peekActor: null, peekedCard: null });
     later(nextRound, 700);
   }
-  function start() {
+  /** `prologue` plays the establishing film first (the menu's Story mode does; replays and tests skip it). */
+  function start(options: { prologue?: boolean } = {}) {
     attentionPlan.current = null; penaltyShot.current = false; opponentInView.current = true;
     seenLoud.current.clear(); loudAt.current = reliefAt.current = -Infinity;
     clearTimers(); tableAudio.init(); tableAudio.stopVoice(); tableAudio.playAmbient(null);
     pendingDeaths.current = []; queuedDeaths.current.clear(); lastDistantAt.current = -Infinity; localShotUntil.current = 0;
+    dialogueMemory.current.reset();lastSpokenOpening.current='';
     runSerial.current++; localShotSerial.current = ambientSerial.current = 0;
     ambientDueAt.current = Date.now() + nextAmbientDelay();
     speechEntries.current = []; speechIdle.current = null; completedRounds.current.clear(); recordedHands.current.clear();
     const fresh = initial();
     fresh.introShort = openingSeen.current; openingSeen.current = true;
     current.current = fresh; setGame(fresh);
-    beginMatch(1, false);
+    beginMatch(1, false, !!options.prologue);
   }
   function fold() {
     const state = current.current;
@@ -554,7 +650,8 @@ export function useGame() {
   }
 
   function resolveShot(shooter: Side) {
-    if (shooter === 'ai' ? current.current.phase !== 'AI_SHOOTING' : !['PLAYER_SHOOTING','HOST_FORCE_SHOT'].includes(current.current.phase)) return;
+    const forcedTarget = current.current.phase === 'HOST_FORCE_SHOT' ? current.current.forceTarget ?? 'player' : null;
+    if (shooter === 'ai' ? current.current.phase !== 'AI_SHOOTING' && forcedTarget !== 'ai' : current.current.phase !== 'PLAYER_SHOOTING' && forcedTarget !== 'player') return;
     const wait=lastDistantAt.current+4000-Date.now();if(wait>0){if(localPending.current===null){clearGroup(holdTimers.current);clearGroup(timeoutTimers.current);update({awaitingTrigger:false,triggerHeld:false,triggerProgress:1});localPending.current=later(()=>{localPending.current=null;resolveShot(shooter);},wait);}return;}
     cancel(impatient.current); impatient.current = null;
     clearGroup(holdTimers.current); clearGroup(drainTimers.current);
@@ -575,8 +672,8 @@ export function useGame() {
       shotEffect: fired.fired ? 'shot' : 'click', shotId, gunTransfer: null, phase: 'ROUND_RESULT', dead: fired.fired ? shooter : null,
       aiShotStartedAt: null, aiShotDurationMs: null, triggerDeadline: null, triggerRemainingMs: null,
       message: fired.fired ? '' : 'Click. An empty chamber.' });
-    // Only an empty click is set down and pushed back. A fatal shot drops the revolver where it falls.
-    if(!fired.fired)later(()=>{if(current.current.shotId===shotId)slideGun(shooter,'return');},GUN_SET_DOWN_MS,gunTimers.current);
+    // An empty click is set down and pushed back. A fatal shot drops the revolver where it falls, unless the Host fired it: then the Host sets it down.
+    if(!fired.fired||wasForced)later(()=>{if(current.current.shotId===shotId)slideGun(shooter,'return');},GUN_SET_DOWN_MS,gunTimers.current);
     if (fired.fired) tableAudio.playShot({ id: shotId, kind: 'local', roomId: state.roomNumber });
     else { tableAudio.play('click'); if(shooter==='ai') tableAudio.playStory('gasp'); }
     if (!penaltyShot.current) completeRound();
@@ -589,9 +686,9 @@ export function useGame() {
       else later(() => current.current.roomNumber < 3 ? transitionRoom() : endingWin(), 2400, storyTimers.current);
     }
     else {
-      later(() => wasForced ? hostSay('forced_shot') : say(current.current.revolver.currentChamber >= CONFIG.DANGER_CHAMBER ? 'danger' : shooter === 'ai' ? 'ai_survives_click' : 'player_survives_click'), 1000);
+      later(() => {react(shooter==='ai'?'survive':'player-click');wasForced?hostSay('forced_shot'):say(shooter==='ai'?'ai_survives_click':'player_survives_click',true);},GUN_SET_DOWN_MS+GUN_SLIDE_MS+50);
       later(() => {
-        update({ forceShotAt: null });
+        update({ forceShotAt: null, forceTarget: null });
         if (penaltyShot.current) { penaltyShot.current = false; update({ shotEffect: null, shotId: null }); enterDecision('The penalty is complete. Your hand continues.'); }
         else sweep();
       }, 3400);
@@ -640,11 +737,13 @@ export function useGame() {
     update({ abilities: { ...state.abilities, [side]: { ...state.abilities[side], spin: false } },
       revolver: createRevolver(), spinning: side, spinSerial: serial, message: 'The cylinder turns. Six chambers again.',
       stats: recordAbility(state.stats, side, 'spin') });
-    tableAudio.play('spin'); say(side === 'player' ? 'player_spins' : 'opp_spins');
+    say(side === 'player' ? 'player_spins' : 'opp_spins');
+    // The ratchet sounds when the hand actually swipes the cylinder, not when the button is pressed.
+    later(() => { if (current.current.spinSerial === serial && current.current.spinning === side) tableAudio.play('spin'); }, SPIN_SWIPE_MS);
     later(() => {
       if (current.current.spinSerial !== serial || current.current.spinning !== side) return;
       update({ spinning: null }); after?.();
-    }, 800);
+    }, SPIN_MS);
   }
   function spinCylinder() {
     const state = current.current;
@@ -654,7 +753,9 @@ export function useGame() {
   function opponentShot() {
     update({ phase: 'AI_SHOOTING', suspense: true, awaitingTrigger: false, triggerHeld: false, triggerProgress: 0, aiShotStartedAt: null, aiShotDurationMs: null });
     slideGun('ai', 'to-shooter');
-    say('ai_loses_hand', true);
+    // The 10 second limit starts once the revolver has reached the captive's hand.
+    later(() => { if (current.current.phase === 'AI_SHOOTING') startAiDeadline(); }, current.current.gunTransfer?.duration ?? GUN_SLIDE_MS, gunTimers.current);
+    if(current.current.roomNumber!==3)say('ai_loses_hand', true);
     function hesitate() {
       tableAudio.play('tension');
       const fired = Math.max(0, current.current.revolver.currentChamber - 1);
@@ -696,6 +797,8 @@ export function useGame() {
     const playerBust = handScore(round.player).bust, aiBust = handScore(round.ai).bust;
     update({ phase: 'ROUND_RESULT', result, message: result === 'tie' ? 'PUSH — nobody shoots' : playerBust ? 'BUST — you lose the hand' : aiBust ? `${OPPONENTS[current.current.roomNumber].name} BUST — you win the hand` : result === 'player' ? 'You win the hand' : 'You lose the hand' });
     hostSay('round_result');
+    if(result==='player')react('loss');
+    else if(result==='ai'){react('relief');if(!playerBust)say('player_loses_hand',true);}
     if (result === 'tie') { say('push'); later(() => { completeRound(); sweep(); }, 2000); }
     else later(() => {
       if (result === 'player') opponentShot();
@@ -762,5 +865,13 @@ export function useGame() {
     }, CONFIG.PEEK_DURATION_MS);
   }
 
-  return { game, start, fold, hit, stand, pullTrigger, beginTriggerHold, endTriggerHold, spinCylinder, peek, finishSpeech, advanceOpening, skipOpening, setOpponentInView, forceShot };
+  /** Opening the rules (or any overlay) stops the decision clock; closing it resumes with the time that was left. */
+  function pauseDecisionClock(paused: boolean) {
+    if (decisionPaused.current === paused) return;
+    decisionPaused.current = paused;
+    const state = current.current;
+    if (paused && state.decisionDeadline !== null) { clearGroup(decisionTimers.current); update({ decisionPausedMs: Math.max(0, state.decisionDeadline - Date.now()), decisionDeadline: null }); }
+    else if (!paused && state.decisionPausedMs !== null && (state.phase === 'PLAYER_DECISION' || state.phase === 'PLAYER_PEEKING')) armDecisionClock(Math.max(1000, state.decisionPausedMs));
+  }
+  return { game, finishTyping, start, fold, hit, stand, pullTrigger, pauseDecisionClock, beginTriggerHold, endTriggerHold, spinCylinder, peek, finishSpeech, advanceOpening, skipOpening, skipPrologue, setOpponentInView, forceShot };
 }

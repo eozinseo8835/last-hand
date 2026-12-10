@@ -25,22 +25,35 @@ describe('three captive policies', () => {
     expect(opponentAction(1, cards('10', '7'), () => .25)).toBe('stand');
   });
 
-  it('makes the Gambler hit soft 17 while standing on hard 17 and higher', () => {
-    expect(opponentAction(2, cards('A', '6'))).toBe('hit');
-    expect(opponentAction(2, cards('10', '7'))).toBe('stand');
-    expect(opponentAction(2, cards('A', '6', '10'))).toBe('stand');
-    expect(opponentAction(2, cards('A', '7'))).toBe('stand');
-    expect(opponentAction(2, cards('10', '6'))).toBe('hit');
+  it('makes the Gambler hit soft 17 and usually stand on hard 17 and higher', () => {
+    const steady = () => .99;
+    expect(opponentAction(2, cards('A', '6'), steady)).toBe('hit');
+    expect(opponentAction(2, cards('10', '7'), steady)).toBe('stand');
+    expect(opponentAction(2, cards('A', '6', '10'), steady)).toBe('stand');
+    expect(opponentAction(2, cards('A', '7'), steady)).toBe('stand');
+    expect(opponentAction(2, cards('10', '6'), steady)).toBe('hit');
   });
 
-  it('makes the Survivor stand on all seventeen totals, and never hits a bust or twenty-one', () => {
-    expect(opponentAction(3, cards('A', '6'))).toBe('stand');
-    expect(opponentAction(3, cards('10', '7'))).toBe('stand');
-    expect(opponentAction(3, cards('10', '6'))).toBe('hit');
+  it('makes the Survivor usually stand on all seventeen totals, and never hits a bust or twenty-one', () => {
+    const steady = () => .99;
+    expect(opponentAction(3, cards('A', '6'), steady)).toBe('stand');
+    expect(opponentAction(3, cards('10', '7'), steady)).toBe('stand');
+    expect(opponentAction(3, cards('10', '6'), steady)).toBe('hit');
     for (const room of rooms) {
       expect(opponentAction(room, cards('10', '10', '2'), () => 0)).toBe('stand');
       expect(opponentAction(room, cards('A', 'K'), () => 0)).toBe('stand');
     }
+  });
+
+  it('lets captives crack and chase 21 past seventeen now and then, without ever seeing the player hand', () => {
+    const rate = (room: RoomNumber, hand: Card[]) => { const random = createTensionRandom(7300 + room); let hits = 0; for (let i = 0; i < 20000; i++) if (opponentAction(room, hand, random) === 'hit') hits++; return hits / 20000; };
+    expect(Math.abs(rate(2, cards('10', '7')) - OPPONENTS[2].gamble17)).toBeLessThan(.015);
+    expect(Math.abs(rate(2, cards('10', '8')) - OPPONENTS[2].gamble18)).toBeLessThan(.015);
+    expect(Math.abs(rate(3, cards('10', '7')) - OPPONENTS[3].gamble17)).toBeLessThan(.015);
+    expect(rate(3, cards('10', '8'))).toBe(0);
+    expect(rate(2, cards('10', '9'))).toBe(0);   // never at 19+
+    expect(OPPONENTS[2].gamble17).toBeGreaterThan(OPPONENTS[3].gamble17);
+    expect(opponentAction.length).toBeLessThanOrEqual(3);   // room, cards, random: no player hand
   });
 
   it('uses individual bluff chances below seventeen and confident openings at seventeen', () => {

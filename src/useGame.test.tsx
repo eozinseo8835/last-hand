@@ -1,4 +1,5 @@
-import { GUN_SLIDE_MS, GUN_SET_DOWN_MS } from './gunTransfer';
+import {readingHold} from './readability';
+import { GUN_SLIDE_MS, GUN_SET_DOWN_MS, SPIN_MS, SPIN_SWIPE_MS } from './gunTransfer';
 import { planAttention } from './attention';
 // @vitest-environment jsdom
 import { act, type ReactNode } from 'react';
@@ -8,15 +9,18 @@ import App from './App';
 import { useGame } from './useGame';
 import { CONFIG, createDeck, createRevolver, dealRound, handTotal, type Card, type Round } from './game';
 import { HOST, OPPONENTS, opponentAction } from './campaign';
-import { HOST_DIALOGUE, OPENING_LINES, OPPONENT_DIALOGUE, SHORT_INTRO, shouldExchange } from './campaignDialogue';
+import { HOST_DIALOGUE, OPENING_LINES, OPPONENT_DIALOGUE, ROOM_ARRIVAL, SHORT_INTRO, shouldExchange } from './campaignDialogue';
 import type { DialogueCategory } from './dialogue';
 import { tableAudio } from './audio';
 import { createVoicePlan } from './voice';
 import { chooseRoundEvent, cosmeticRandom } from './tension';
-import { OPENING_STAGES, stageDurationMs, type CinematicStage } from './cinematics';
+import { ARRIVAL_STORY, MASK_LINE } from './storyBeats';
+import { OPENING_STAGES, PROLOGUE_MS, stageDurationMs, type CinematicStage } from './cinematics';
 import { DISTANT_SHOT_GAP_MS } from './roomLife';
 
 vi.mock('./Scene', () => ({ default: () => null }));
+// Pass-through spy so one test can hold a captive line open (a captive that keeps talking).
+vi.mock('./readability', async importOriginal => { const actual = await importOriginal<typeof import('./readability')>(); return { ...actual, readingHold: Object.assign(vi.fn(actual.readingHold), { actual: actual.readingHold }) }; });
 vi.mock('./attention', async importOriginal => { const actual = await importOriginal<typeof import('./attention')>(); return { ...actual, planAttention: vi.fn(actual.planAttention) }; });
 vi.mock('./audio', () => ({ tableAudio: { init: vi.fn(), play: vi.fn(), mute: vi.fn(), startVoice: vi.fn(), stopVoice: vi.fn(), getVoiceLevel: vi.fn(() => 0), setHeartbeat: vi.fn(), setEvent: vi.fn(), playStory: vi.fn(), getHeartbeatLevel: vi.fn(() => 0), playShot: vi.fn(() => true), setHooded: vi.fn(), playContact: vi.fn(), playAmbient: vi.fn() } }));
 vi.mock('./tension', async importOriginal => {
@@ -51,7 +55,6 @@ const FOLD_TO_DECISION = 700 + DEAL_COMPLETE;
 const DEALER_BUST_MS = 950 + CONFIG.PEEK_DURATION_MS + 2 * (CONFIG.DEAL_SPEED + 200);
 const AI_INITIAL_HESITATION = 2000;
 const GUARD_TO_RULES = OPENING_STAGES.slice(0, OPENING_STAGES.indexOf('rules')).reduce((sum, stage) => sum + stageDurationMs(stage), 0);
-const CUT_TO_DEAL = stageDurationMs('cut-opponent') + stageDurationMs('cut-player') + stageDurationMs('rub-wrists');
 
 let latest!: ReturnType<typeof useGame>;
 function Harness() { latest = useGame(); return null; }
@@ -73,7 +76,11 @@ function button(text: string): HTMLButtonElement {
   if (!found) throw new Error(`Button not found: ${text}`);
   return found;
 }
-function clickRaw(text: string) { act(() => button(text).click()); }
+function clickRaw(text: string) {
+  // Story mode leads to the name step, whose submit button is "Sit down".
+  if (text === 'Sit down' && ![...container.querySelectorAll('button')].some(node => node.textContent?.includes('Sit down'))) act(() => button('Story mode').click());
+  act(() => button(text).click());
+}
 function click(text: string) {
   clickRaw(text);
   if (text === 'Sit down') clickRaw('Skip introduction');
@@ -309,7 +316,7 @@ describe('shared revolver, continuous trigger hold, and replay', () => {
     peekSuccessfully();
     vi.mocked(dealRound).mockImplementation(() => copy(playerBusts)); act(() => latest.fold()); advance(FOLD_TO_DECISION);
     act(() => latest.hit()); advance(CONFIG.DEAL_SPEED + 950 + 1500 + GUN_SLIDE_MS);
-    act(() => latest.spinCylinder()); advance(800); holdTrigger(); advanceStoryUntil(() => latest.game.phase === 'GAME_OVER');
+    act(() => latest.spinCylinder()); advance(SPIN_MS); holdTrigger(); advanceStoryUntil(() => latest.game.phase === 'GAME_OVER');
     expect(latest.game.phase).toBe('GAME_OVER'); expect(latest.game.hasHit).toBe(true); expect(latest.game.folds).toBe(2);
     expect(latest.game.abilities.player).toEqual({ spin: false, peek: false });
     vi.mocked(createRevolver).mockReturnValue({ bulletChamber: 4, currentChamber: 1 }); startMatch();
@@ -409,7 +416,7 @@ describe('rendered blackjack controls and hidden information', () => {
     mount(<App/>); advance(1000);
     expect(tableAudio.init).not.toHaveBeenCalled(); expect(tableAudio.startVoice).not.toHaveBeenCalled();
     clickRaw('Sit down'); expect(tableAudio.init).toHaveBeenCalledTimes(1);
-    advance(GUARD_TO_RULES);
+    expect(container.querySelector('.prologue-overlay')).not.toBeNull(); advance(PROLOGUE_MS + GUARD_TO_RULES);
     expect(tableAudio.startVoice).toHaveBeenLastCalledWith(createVoicePlan(OPENING_LINES[0], 'intro_rules', false, 0, HOST.voice), 'host');
     const introVoice = vi.mocked(tableAudio.startVoice).mock.calls.at(-1)![0];
     clickRaw('Skip introduction'); advance(DEAL_COMPLETE);
@@ -496,15 +503,10 @@ describe('trigger commitment and hesitation', () => {
     expect(tableAudio.play).not.toHaveBeenCalledWith('click'); expect(localShots()).toHaveLength(0);
   });
 
-  it('warns at ten and five seconds remaining with a voice fade gap', () => {
-    startPlayerShot();
-    advance(4999); expect(allSpeech().some(line=>line.category==='trigger_warning')).toBe(false);
-    advance(1); expect(latest.game.speech).toBeNull();
-    advance(100); expect(latest.game.speech?.speaker).toBe('host');
-    expect(latest.game.speech?.text).toBe('Ten seconds.');
-    advance(4900); expect(latest.game.speech).toBeNull();
-    advance(100); expect(latest.game.speech?.text).toBe('Last chance to do it yourself.');
-    expect(latest.game.revolver.currentChamber).toBe(1);
+  it('queues the timed Host warnings without cutting off a readable line',()=>{
+    startPlayerShot();advance(4999);const current=latest.game.speech;
+    advance(1);expect(allSpeech().some(line=>line.text==='Ten seconds.')).toBe(true);expect(latest.game.speech?.id).toBe(current?.id);
+    advance(5000);expect(allSpeech().some(line=>line.text==='Last chance to do it yourself.')).toBe(true);expect(latest.game.revolver.currentChamber).toBe(1);
   });
 
   it('makes the opponent hesitate longer after more fired chambers, without using a hidden card total', () => {
@@ -513,6 +515,83 @@ describe('trigger commitment and hesitation', () => {
     expect(latest.game.phase).toBe('AI_SHOOTING');
     finishQueuedSpeech(); advance(AI_INITIAL_HESITATION); expect(latest.game.revolver.currentChamber).toBe(3);
     advance(600); expect(latest.game.revolver.currentChamber).toBe(4);
+  });
+});
+
+describe('decision time limit', () => {
+  it('gives every decision thirty seconds, warns at ten, then makes you face the chamber and lets the hand continue', () => {
+    vi.mocked(createRevolver).mockReturnValue({ bulletChamber: 6, currentChamber: 1 }); startDecision();
+    expect(latest.game.decisionDeadline).toBe(Date.now() + CONFIG.DECISION_TIMEOUT_MS);
+    const hand = latest.game.round!.player.length;
+    advance(CONFIG.DECISION_TIMEOUT_MS - CONFIG.DECISION_WARNING_MS);
+    expect(allSpeech().some(line => line.speaker === 'host' && line.text === 'Ten seconds.')).toBe(true);
+    expect(latest.game.phase).toBe('PLAYER_DECISION');
+    advance(CONFIG.DECISION_WARNING_MS - 1); expect(latest.game.phase).toBe('PLAYER_DECISION');
+    advance(1);
+    expect(latest.game.phase).toBe('PLAYER_SHOOTING'); expect(latest.game.decisionDeadline).toBeNull();
+    expect(latest.game.stats.forcedShots).toBe(1);
+    advance(GUN_SLIDE_MS); holdTrigger();
+    expect(latest.game.shotEffect).toBe('click'); expect(latest.game.dead).toBeNull();
+    for (let i = 0; i < 80 && latest.game.phase !== 'PLAYER_DECISION'; i++) advance(100);
+    expect(latest.game.phase).toBe('PLAYER_DECISION'); expect(latest.game.round!.player).toHaveLength(hand);
+    expect(latest.game.decisionDeadline).toBe(Date.now() + CONFIG.DECISION_TIMEOUT_MS);
+  });
+
+  it('starts a fresh thirty seconds after each HIT and stops the clock once you stand', () => {
+    vi.mocked(dealRound).mockImplementation(() => copy(fixture([card('2', 'spades'), card('3', 'hearts')], [card('9', 'clubs'), card('8', 'diamonds')]))); startDecision();
+    advance(20000); act(() => latest.hit()); advance(CONFIG.DEAL_SPEED);
+    expect(latest.game.phase).toBe('PLAYER_DECISION');
+    expect(latest.game.decisionDeadline! - Date.now()).toBeGreaterThan(CONFIG.DECISION_TIMEOUT_MS - 1000);
+    act(() => latest.stand()); expect(latest.game.decisionDeadline).toBeNull();
+  });
+
+  it('pauses while the rules are open and resumes with the time that was left', () => {
+    startDecision(); advance(12000);
+    act(() => latest.pauseDecisionClock(true));
+    expect(latest.game.decisionDeadline).toBeNull(); expect(latest.game.decisionPausedMs).toBe(CONFIG.DECISION_TIMEOUT_MS - 12000);
+    advance(60000); expect(latest.game.phase).toBe('PLAYER_DECISION');
+    act(() => latest.pauseDecisionClock(false));
+    expect(latest.game.decisionDeadline).toBe(Date.now() + CONFIG.DECISION_TIMEOUT_MS - 12000);
+  });
+});
+
+describe('captive trigger time limit', () => {
+  afterEach(() => { vi.mocked(readingHold).mockImplementation((readingHold as unknown as { actual: typeof readingHold }).actual); });
+  // In this harness captive speech never finishes by itself, so a captive left talking never reaches its own pull.
+  function captiveHoldsRevolver(bulletChamber: number) {
+    vi.mocked(createRevolver).mockReturnValue({ bulletChamber, currentChamber: 1 }); startDecision();
+    act(() => latest.stand()); for (let i = 0; i < 200 && latest.game.phase !== 'AI_SHOOTING'; i++) advance(25);
+    expect(latest.game.phase).toBe('AI_SHOOTING');
+    const transfer = latest.game.gunTransfer!; expect(transfer).toMatchObject({ stage: 'to-shooter', side: 'ai' });
+    // Keep the captive talking: its lines stay on screen for a minute, so it never reaches its own pull.
+    vi.mocked(readingHold).mockReturnValue(60000);
+    return transfer.startedAt + transfer.duration;
+  }
+  it('lets the Host complete a stalled captive pull at exactly 10 seconds after the revolver reaches its hand', () => {
+    const inHand = captiveHoldsRevolver(6);
+    advance(inHand + CONFIG.AI_TRIGGER_TIMEOUT_MS - 1 - Date.now()); expect(latest.game.phase).toBe('AI_SHOOTING'); expect(latest.game.revolver.currentChamber).toBe(1);
+    advance(1); expect(latest.game.phase).toBe('HOST_FORCE_SHOT'); expect(latest.game.forceTarget).toBe('ai');
+    expect(latest.game.speech?.speaker).not.toBe('captive');
+    advance(4200 - 1); expect(latest.game.phase).toBe('HOST_FORCE_SHOT'); advance(1);
+    expect(latest.game.phase).toBe('ROUND_RESULT'); expect(latest.game.shotEffect).toBe('click'); expect(latest.game.revolver.currentChamber).toBe(2);
+    expect(latest.game.dead).toBeNull();
+    advance(GUN_SET_DOWN_MS); expect(latest.game.gunTransfer).toMatchObject({ stage: 'return', side: 'ai', owner: 'host' });
+    advance(4000); expect(latest.game.forceTarget).toBeNull(); expect(latest.game.forceShotAt).toBeNull();
+    expect(vi.mocked(tableAudio.play).mock.calls.filter(([sound]) => sound === 'hammer')).toHaveLength(1);
+  });
+  it('fires one local shot when the forced chamber is live, kills the captive, and the Host sets the revolver down', () => {
+    const inHand = captiveHoldsRevolver(1);
+    advance(inHand + CONFIG.AI_TRIGGER_TIMEOUT_MS + 4200 - Date.now());
+    expect(latest.game.dead).toBe('ai'); expect(latest.game.shotEffect).toBe('shot'); expect(localShots()).toHaveLength(1);
+    expect(latest.game.guestsRemaining).toBe(7);
+    advance(GUN_SET_DOWN_MS); expect(latest.game.gunTransfer).toMatchObject({ stage: 'return', side: 'ai', owner: 'host' });
+    advance(1000); expect(localShots()).toHaveLength(1);
+  });
+  it('never forces a captive that pulls in time', () => {
+    captiveHoldsRevolver(6); finishQueuedSpeech(); advance(AI_INITIAL_HESITATION);
+    expect(latest.game.phase).toBe('ROUND_RESULT'); expect(latest.game.revolver.currentChamber).toBe(2);
+    advance(CONFIG.AI_TRIGGER_TIMEOUT_MS + 5000);
+    expect(latest.game.forceTarget).toBeNull(); expect(latest.game.revolver.currentChamber).toBe(2);
   });
 });
 
@@ -527,10 +606,11 @@ describe('one-time SPIN per side and match', () => {
     act(() => latest.spinCylinder());
     expect(latest.game.spinning).toBe('player'); expect(latest.game.abilities.player.spin).toBe(false);
     expect(latest.game.abilities.ai.spin).toBe(true); expect(latest.game.revolver).toEqual({ bulletChamber: 3, currentChamber: 1 });
-    expect(tableAudio.play).toHaveBeenCalledWith('spin');
+    // The ratchet plays when the hand swipes the cylinder.
+    expect(tableAudio.play).not.toHaveBeenCalledWith('spin'); advance(SPIN_SWIPE_MS); expect(tableAudio.play).toHaveBeenCalledWith('spin');
     act(() => { latest.spinCylinder(); latest.beginTriggerHold(); });
     expect(latest.game.triggerHeld).toBe(false); expect(latest.game.spinSerial).toBe(1);
-    advance(800); expect(latest.game.spinning).toBeNull(); expect(latest.game.phase).toBe('PLAYER_SHOOTING');
+    advance(SPIN_MS - SPIN_SWIPE_MS); expect(latest.game.spinning).toBeNull(); expect(latest.game.phase).toBe('PLAYER_SHOOTING');
     expect(latest.game.awaitingTrigger).toBe(true); expect(latest.game.shotEffect).toBeNull();
     act(() => latest.spinCylinder()); expect(latest.game.spinSerial).toBe(1);
     holdTrigger(); expect(latest.game.revolver.currentChamber).toBe(2);
@@ -555,12 +635,12 @@ describe('one-time SPIN per side and match', () => {
       expect(latest.game.spinning).toBe('ai'); expect(latest.game.abilities.ai.spin).toBe(false);
       expect(latest.game.revolver).toEqual({ bulletChamber: 5, currentChamber: 1 });
       expect(latest.game.abilities.player.spin).toBe(true);
-      advance(800 + AI_INITIAL_HESITATION); expect(latest.game.revolver.currentChamber).toBe(2);
+      advance(SPIN_MS + AI_INITIAL_HESITATION); expect(latest.game.revolver.currentChamber).toBe(2);
     }
   });
 
   it('ends the match within six trigger pulls after its last SPIN', () => {
-    startPlayerShot(); act(() => latest.spinCylinder()); advance(800);
+    startPlayerShot(); act(() => latest.spinCylinder()); advance(SPIN_MS);
     expect(latest.game.abilities.player.spin).toBe(false);
     for (let pull = 1; pull <= CONFIG.NUM_CHAMBERS; pull++) {
       holdTrigger(); expect(latest.game.revolver.currentChamber).toBe(pull + 1);
@@ -578,7 +658,7 @@ describe('one-time SPIN per side and match', () => {
     vi.mocked(createRevolver).mockReturnValue({ bulletChamber: 6, currentChamber: 4 }); startDecision();
     act(() => latest.stand()); advance(950);
     vi.mocked(createRevolver).mockReturnValue({ bulletChamber: 6, currentChamber: 1 }); advance(1500); finishQueuedSpeech();
-    expect(latest.game.spinning).toBe('ai'); advance(800 + AI_INITIAL_HESITATION);
+    expect(latest.game.spinning).toBe('ai'); advance(SPIN_MS + AI_INITIAL_HESITATION);
     expect(latest.game.revolver.currentChamber).toBe(2); expect(latest.game.abilities.ai.spin).toBe(false);
     const creations = vi.mocked(createRevolver).mock.calls.length;
     for (let chamber = 2; chamber <= 4; chamber++) {
@@ -739,7 +819,7 @@ describe('three-room campaign, bracket, and run statistics', () => {
     peekSuccessfully(); act(() => latest.fold()); advance(FOLD_TO_DECISION);
     expect(latest.game.folds).toBe(2); expect(latest.game.abilities.player.peek).toBe(false);
     act(() => latest.stand()); advance(950 + 1500 + GUN_SLIDE_MS);
-    act(() => latest.spinCylinder()); advance(800); holdTrigger();
+    act(() => latest.spinCylinder()); advance(SPIN_MS); holdTrigger();
     expect(latest.game.revolver.currentChamber).toBe(2); expect(latest.game.abilities.player.spin).toBe(false);
     expect(latest.game.stats.highestChamber).toBe(2);
     vi.mocked(dealRound).mockImplementation(() => copy(dealerBusts)); nextDecisionAfterEmptyShot();
@@ -760,7 +840,7 @@ describe('three-room campaign, bracket, and run statistics', () => {
     act(() => latest.stand()); advance(950 + 1500 + GUN_SLIDE_MS);
     vi.mocked(createRevolver).mockReturnValue({ bulletChamber: 1, currentChamber: 1 }); finishQueuedSpeech();
     expect(latest.game.spinning).toBe('ai'); expect(latest.game.abilities.ai.spin).toBe(false);
-    advance(800 + AI_INITIAL_HESITATION); expect(latest.game.dead).toBe('ai');
+    advance(SPIN_MS + AI_INITIAL_HESITATION); expect(latest.game.dead).toBe('ai');
     advanceStoryUntil(() => latest.game.roomNumber === 2 && latest.game.phase === 'PLAYER_DECISION');
     expect(latest.game.abilities.ai.spin).toBe(true); expect(latest.game.stats.abilitiesUsed.ai.spin).toBe(1);
   });
@@ -798,6 +878,7 @@ describe('three-room campaign, bracket, and run statistics', () => {
     expect(latest.game.stats.guestsRemainingWhenFell).toBe(room === 2 ? 3 : 1);
     advance(2400); expect(latest.game.storyStage).toBe('monitor');
     advance(2200); expect(latest.game.storyStage).toBe('no-signal');
+    advance(1500); expect(latest.game.storyStage).toBe('payout'); expect(latest.game.phase).toBe('ENDING_DEATH');
     advanceStoryUntil(() => latest.game.phase === 'GAME_OVER');
     expect(latest.game.stats).toMatchObject({ roomsCleared: room - 1, handsLost: 1, hits: 2, busts: 1 });
     expect(latest.game.stats.endedAt).not.toBeNull();
@@ -824,11 +905,11 @@ describe('campaign rules, personality policies, and serialized speakers', () => 
       act(() => { latest.advanceOpening(); latest.advanceOpening(); });
       expect(latest.game.speech).toBeNull(); advance(99); expect(latest.game.speech).toBeNull(); advance(1);
     }
-    expect(latest.game.storyStage).toBe('cut-opponent'); expect(latest.game.stats.roundsPlayed).toBe(0);
-    advance(CUT_TO_DEAL); expect(latest.game.phase).toBe('SHUFFLING');
+    // Both restraints were already cut before the rules, so the last rule goes straight to the table.
+    expect(latest.game.storyStage).toBe('table'); expect(latest.game.phase).toBe('SHUFFLING'); expect(latest.game.tiesCut).toEqual({ player: true, ai: true });
     act(() => latest.start()); advance(GUARD_TO_RULES);
     expect(latest.game.introShort).toBe(true); expect(latest.game.speech?.text).toBe(SHORT_INTRO);
-    act(() => latest.advanceOpening()); advance(100 + CUT_TO_DEAL); expect(latest.game.phase).toBe('SHUFFLING');
+    act(() => latest.advanceOpening()); advance(100); expect(latest.game.phase).toBe('SHUFFLING');
   });
 
   it('can skip during the hood and cancels all old opening callbacks', () => {
@@ -872,7 +953,7 @@ describe('campaign rules, personality policies, and serialized speakers', () => 
     const line = latest.game.speech!;
     expect(line.speaker).toBe('captive');
     const duration = createVoicePlan(line.text, line.category, line.danger, line.chambersFired, OPPONENTS[1].voice).duration;
-    advance(duration + 499); expect(latest.game.dead).toBeNull(); expect(latest.game.speech?.id).toBe(line.id);
+    advance(duration + readingHold(line.text)-1); expect(latest.game.dead).toBeNull(); expect(latest.game.speech?.id).toBe(line.id);
     advance(1 + 100); expect(latest.game.speech).toBeNull();
     advance(AI_INITIAL_HESITATION - 1); expect(latest.game.dead).toBeNull();
     advance(1); expect(latest.game.dead).toBe('ai'); expect(latest.game.shotEffect).toBe('shot');
@@ -887,6 +968,8 @@ describe('campaign rules, personality policies, and serialized speakers', () => 
     expect(latest.game.speech).toMatchObject({ speaker: 'host', category: 'ending_win', text: 'See you next season.', danger: false, chambersFired: 0 });
     advance(4000); expect(latest.game.storyStage).toBe('viewers');
     advance(1500); expect(latest.game.storyStage).toBe('title');
+    advance(1800); expect(latest.game.storyStage).toBe('mask');
+    expect(latest.game.speech).toMatchObject({ speaker: 'host', category: 'ending_win', text: MASK_LINE });
     advanceStoryUntil(() => latest.game.phase === 'GAME_OVER'); expect(latest.game.stats.roomsCleared).toBe(3);
   });
 
@@ -936,39 +1019,38 @@ function advanceOpeningTo(stage: CinematicStage) {
 }
 
 describe('guard hoods, restraints, and safe room arrivals', () => {
-  it('removes the player hood before the captive hood and keeps every game action locked until both ties are cut', () => {
+  it('unhoods both guests, cuts both restraints and only then lets the guard leave, keeping every game action locked until the rules end', () => {
     mount(); act(() => latest.start());
     const stages = OPENING_STAGES.slice(0, OPENING_STAGES.indexOf('rules'));
+    // Regression: the guard must not exit and then reappear to cut the restraints.
+    expect(stages.indexOf('cut-opponent')).toBeGreaterThan(stages.indexOf('opponent-unhood'));
+    expect(stages.indexOf('cut-player')).toBeGreaterThan(stages.indexOf('cut-opponent'));
+    expect(stages.indexOf('guard-exit')).toBeGreaterThan(stages.indexOf('rub-wrists'));
+    const ties = (stage: CinematicStage) => stage === 'cut-player' ? { player: false, ai: true }
+      : ['rub-wrists', 'guard-exit'].includes(stage) ? { player: true, ai: true } : { player: false, ai: false };
     expect(latest.game.tiesCut).toEqual({ player: false, ai: false });
     for (const stage of stages) {
       expect(latest.game.phase).toBe('OPENING');
       expect(latest.game.cinematic).toMatchObject({ stage, mode: 'full', startedAt: Date.now() });
-      expect(latest.game.tiesCut).toEqual({ player: false, ai: false });
+      expect(latest.game.tiesCut).toEqual(ties(stage));
       act(() => { latest.hit(); latest.stand(); latest.fold(); latest.peek(); latest.spinCylinder(); latest.beginTriggerHold(); });
       expect(latest.game.round).toBeNull(); expect(latest.game.folds).toBe(3);
       expect(latest.game.abilities.player).toEqual({ spin: true, peek: true });
       advance(stageDurationMs(stage) - 1); expect(latest.game.cinematic?.stage).toBe(stage);
       advance(1);
     }
-    expect(latest.game.cinematic?.stage).toBe('rules');
+    expect(latest.game.cinematic?.stage).toBe('rules'); expect(latest.game.tiesCut).toEqual({ player: true, ai: true });
     expect(tableAudio.setHooded).toHaveBeenCalledWith(true);
     expect(tableAudio.setHooded).toHaveBeenLastCalledWith(false);
     const cues = vi.mocked(tableAudio.playStory).mock.calls.map(([cue]) => cue);
     expect(cues.indexOf('door-creak')).toBeLessThan(cues.indexOf('burlap-tug'));
     expect(cues.filter(cue => cue === 'burlap-tug')).toHaveLength(2);
-    expect(cues).toContain('gasp'); expect(cues).toContain('door-slam');
-    advanceOpeningTo('cut-opponent');
-    expect(latest.game.tiesCut).toEqual({ player: false, ai: false });
-    expect(latest.game.round).toBeNull();
-    advance(stageDurationMs('cut-opponent'));
-    expect(latest.game.cinematic?.stage).toBe('cut-player');
-    expect(latest.game.tiesCut).toEqual({ player: false, ai: true });
-    act(() => latest.hit()); expect(latest.game.round).toBeNull();
-    advance(stageDurationMs('cut-player'));
-    expect(latest.game.cinematic?.stage).toBe('rub-wrists');
-    expect(latest.game.tiesCut).toEqual({ player: true, ai: true });
-    expect(latest.game.phase).toBe('OPENING');
-    advance(stageDurationMs('rub-wrists'));
+    expect(cues.filter(cue => cue === 'snip')).toHaveLength(2);
+    expect(cues).toContain('gasp');
+    // The door slams after both snips: the guard leaves last.
+    expect(cues.lastIndexOf('snip')).toBeLessThan(cues.indexOf('door-slam'));
+    act(() => latest.hit()); expect(latest.game.round).toBeNull(); expect(latest.game.phase).toBe('OPENING');
+    for (let index = 0; index < OPENING_LINES.length; index++) { act(() => latest.advanceOpening()); advance(100); }
     expect(latest.game.phase).toBe('SHUFFLING'); expect(latest.game.roundNumber).toBe(1);
     expect(vi.mocked(tableAudio.playStory).mock.calls.filter(([cue]) => cue === 'snip')).toHaveLength(2);
     advance(DEAL_COMPLETE); expect(latest.game.phase).toBe('PLAYER_DECISION');
@@ -998,9 +1080,13 @@ describe('guard hoods, restraints, and safe room arrivals', () => {
       expect(latest.game.round).toBeNull(); expect(latest.game.roundNumber).toBe(0);
       advanceOpeningTo('rules');
       expect(latest.game.speech?.speaker).toBe('host');
+      expect(latest.game.tiesCut).toEqual({ player: true, ai: true });
+      // The room's arrival line, then its story lines (room 2: the audience; room 3: the Host's past).
+      expect(latest.game.speech?.text).toBe(ROOM_ARRIVAL[room]);
+      for (const story of ARRIVAL_STORY[room]) { act(() => latest.advanceOpening()); advance(100); expect(latest.game.speech?.text).toBe(story); }
       act(() => latest.advanceOpening()); advance(100);
-      expect(latest.game.cinematic?.stage).toBe('cut-opponent');
-      advance(CUT_TO_DEAL + DEAL_COMPLETE);
+      expect(latest.game.phase).toBe('SHUFFLING');
+      advance(DEAL_COMPLETE);
       expect(latest.game.phase).toBe('PLAYER_DECISION'); expect(latest.game.roomNumber).toBe(room);
       expect(latest.game.tiesCut).toEqual({ player: true, ai: true });
     }
@@ -1275,5 +1361,40 @@ describe('shared centered revolver pickup and controlled return', () => {
     expect(latest.game.gunTransfer).toBeNull(); advance(GUN_SLIDE_MS);
     expect(latest.game.phase).toBe('DEALING'); expect(latest.game.awaitingTrigger).toBe(false);
     expect(latest.game.triggerDeadline).toBeNull(); expect(latest.game.revolver).toBe(revolver);
+  });
+});
+
+describe('Small Update 2 reading and public reactions',()=>{
+ it('keeps a completed or skipped line for its full reading time, while an explicit second click advances',()=>{
+  vi.mocked(dealRound).mockImplementation(()=>copy(safeHits));startDecision();finishQueuedSpeech();act(()=>latest.hit());const speech=latest.game.speech!;expect(speech).toBeTruthy();
+  act(()=>latest.finishTyping(true));advance(readingHold(speech.text)-1);expect(latest.game.speech?.id).toBe(speech.id);advance(1);expect(latest.game.speech).toBeNull();advance(100);
+  if(latest.game.speech){const id=latest.game.speech.id;act(()=>latest.finishTyping(true));expect(latest.game.speech.id).toBe(id);act(()=>latest.finishSpeech());expect(latest.game.speech).toBeNull();}
+ });
+ it('holds both revealed totals before shooting and starts the loss reaction while the gun is still at rest',()=>{
+  startDecision();act(()=>latest.stand());advance(950);expect(latest.game.phase).toBe('ROUND_RESULT');expect(latest.game.revealed).toBe(true);expect(latest.game.reaction).toMatchObject({kind:'loss',room:1});expect(latest.game.gunTransfer).toBeNull();advance(1499);expect(latest.game.phase).toBe('ROUND_RESULT');advance(1);expect(latest.game.phase).toBe('AI_SHOOTING');
+ });
+ it('logs only shown lines, retains speaker names, caps at twenty, and never repeats during a match',()=>{
+  vi.mocked(dealRound).mockImplementation(()=>copy(tied));startDecision();const seen=new Set<string>();let last=0;
+  const collect=()=>{for(const line of latest.game.dialogueLog.filter(l=>l.id>last)){expect(seen.has(line.text)).toBe(false);expect(line.name).toBe(line.speaker==='host'?HOST.name:OPPONENTS[1].name);seen.add(line.text);last=line.id;}expect(latest.game.dialogueLog.length).toBeLessThanOrEqual(20);};
+  for(let round=0;round<10;round++){collect();for(let i=0;i<30&&latest.game.speech;i++){act(()=>latest.finishSpeech());advance(100);collect();}act(()=>latest.stand());advance(950+2000+700+DEAL_COMPLETE);collect();}
+  expect(seen.size).toBeGreaterThan(20);expect(latest.game.dialogueLog).toHaveLength(20);
+ });
+ it('waits until the empty-click return has finished before the survival reaction',()=>{
+  startPlayerShot();holdTrigger();expect(latest.game.reaction?.kind).not.toBe('player-click');advance(GUN_SET_DOWN_MS+GUN_SLIDE_MS+49);expect(latest.game.reaction?.kind).not.toBe('player-click');advance(1);expect(latest.game.gunTransfer).toBeNull();expect(latest.game.reaction).toMatchObject({kind:'player-click'});
+ });
+});
+
+describe('story prologue', () => {
+  it('plays the establishing film only when asked, can be skipped to the hood, and leads into the normal opening', () => {
+    mount(); act(() => latest.start({ prologue: true }));
+    expect(latest.game.phase).toBe('OPENING'); expect(latest.game.storyStage).toBe('prologue');
+    expect(latest.game.tiesCut).toEqual({ player: false, ai: false });
+    advance(PROLOGUE_MS); expect(latest.game.storyStage).toBe('hooded');
+    act(() => latest.start({ prologue: true })); expect(latest.game.storyStage).toBe('hooded'); // a replay goes straight to the short opening
+  });
+  it('skips just the film', () => {
+    mount(); act(() => latest.start({ prologue: true })); advance(2000);
+    act(() => latest.skipPrologue()); expect(latest.game.storyStage).toBe('hooded');
+    advance(PROLOGUE_MS); expect(latest.game.storyStage).not.toBe('hooded');
   });
 });

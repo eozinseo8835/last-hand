@@ -1,7 +1,8 @@
+import type {Reaction} from './reactions';
 import type { GunTransfer } from './gunTransfer';
 import { createCharacter } from './scene/skeleton';
 import type { Attention } from './attention';
-import { bodyLanguage, shotBodyOnly } from './bodyLanguage';
+import { bodyLanguage, bounceRate, shotBodyOnly } from './bodyLanguage';
 import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { CONFIG, type Card, type GamePhase, type Round } from './game';
@@ -11,9 +12,13 @@ import { eventDoorPulse, type OpponentTell, type RoundEvent, type Side } from '.
 import { createActors } from './scene/actors';
 import { createCeilingFeed, createMonitorWall } from './scene/monitors';
 import { cameraRecenter, createLeanState, createLookKeys, createLookState, dragLook, updateKeyboardLook, updateLean, updateLook, wheelLean } from './scene/camera';
-import { cinematicProgress, focusRecovery, hoodCoverage, type CinematicState } from './cinematics';
+import { cinematicProgress, focusRecovery, hoodCoverage, prologueShot, type CinematicState } from './cinematics';
+import { createBurlapHood } from './scene/hood';
 import type { AmbientEvent, DistantShot } from './roomLife';
 import { playerPeekDeck, HOST_HEAD } from './tableLayout';
+import { applyCinematicLook, FilmPipeline, FILM_EFFECT_UNIFORMS } from './scene/cinematic';
+
+export type GraphicsMode = 'cinematic' | 'pixel';
 
 export type SceneProps = {
   phase: GamePhase;
@@ -49,10 +54,12 @@ export type SceneProps = {
   ambientEvent?: AmbientEvent | null;
   aiShotStartedAt?: number | null;
   aiShotDurationMs?: number;
-  gunTransfer?: GunTransfer | null;
+  gunTransfer?: GunTransfer | null;reaction?:Reaction|null;
   attention?: Attention; stress?: number; caught?: 'host' | 'captive' | 'ai' | null;
-  peekStartedAt?: number | null; forceShotAt?: number | null;
+  peekStartedAt?: number | null; forceShotAt?: number | null; forceTarget?: 'player' | 'ai' | null;
   onOpponentInView?: (visible: boolean) => void;
+  /** Read once when the scene mounts; App remounts the scene (key) when it changes. */
+  graphics?: GraphicsMode;
 };
 
 function splatterTexture() {
@@ -182,9 +189,11 @@ export default function Scene(props: SceneProps) {
     renderer.toneMappingExposure = 1.18;
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.autoUpdate = false;
-    renderer.shadowMap.type = THREE.BasicShadowMap;
+    const cinematicMode = (latest.current.graphics ?? 'cinematic') === 'cinematic';
+    renderer.shadowMap.type = cinematicMode ? THREE.PCFSoftShadowMap : THREE.BasicShadowMap;
     const canvas = renderer.domElement;
-    canvas.className = 'pixel-canvas';
+    canvas.className = cinematicMode ? 'pixel-canvas is-cinematic' : 'pixel-canvas';
+    canvas.dataset.graphics = cinematicMode ? 'cinematic' : 'pixel';
     canvas.setAttribute('aria-label', '3D bunker. Hold the left mouse button and drag, or use W A S D, to look around.');
     canvas.dataset.testid = 'bunker-canvas';
     mount.appendChild(canvas);
@@ -193,6 +202,7 @@ export default function Scene(props: SceneProps) {
     world.background = new THREE.Color('#090d0b');
     world.fog = new THREE.FogExp2('#0c110f', .135);
     const camera = new THREE.PerspectiveCamera(68, 16 / 9, .055, 28);
+    let fovPush = 0;
     camera.rotation.order = 'YXZ';
     const room = createRoom(world);
     world.add(camera);
@@ -209,6 +219,16 @@ export default function Scene(props: SceneProps) {
     surveillancePlayer.position.set(0,.45,.90); surveillancePlayer.rotation.y=Math.PI;
     surveillanceRig.pose('seated-resting');
     surveillancePlayer.traverse(object=>object.layers.set(1)); world.add(surveillancePlayer);
+    // Prologue: an outside camera that also sees the player's own hooded body (layer 1), before the first-person opening.
+    const prologueHood = createBurlapHood(); surveillanceRig.head.add(prologueHood.group); prologueHood.update(0);
+    prologueHood.group.traverse(object => object.layers.set(1)); prologueHood.group.visible = false;
+    const prologueCamera = new THREE.PerspectiveCamera(46, 16 / 9, .05, 28); prologueCamera.layers.enable(1); world.add(prologueCamera);
+    const prologueFrom = new THREE.Vector3(), prologueTo = new THREE.Vector3(), prologueLook = new THREE.Vector3();
+    const PROLOGUE_SHOTS: [[number, number, number], [number, number, number], [number, number, number]][] = [
+      [[1.75, 2.2, 2.25], [1.55, 2.12, 1.95], [-.05, .78, -.35]],   // ceiling camera over the player's shoulder
+      [[.80, 1.22, .50], [.42, 1.18, .38], [0, 1.02, -.80]],        // across the felt at the hooded opponent
+      [[-.80, 1.32, -.25], [-.42, 1.22, .28], [0, 1.08, .90]],     // pushing in on you, hooded, in seat six
+    ];
     const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
     const dustGeometry=new THREE.BufferGeometry(),dustPositions=new Float32Array(90);for(let i=0;i<30;i++){dustPositions[i*3]=Math.sin(i*7)*.8;dustPositions[i*3+1]=1.4+(i%7)*.07;dustPositions[i*3+2]=-.3+(i%5)*.15;}dustGeometry.setAttribute('position',new THREE.BufferAttribute(dustPositions,3));const dust=new THREE.Points(dustGeometry,new THREE.PointsMaterial({color:0xb7ac8a,size:.006,transparent:true,opacity:0}));world.add(dust);let dustAt=-Infinity;
     const blood = new THREE.Group();
@@ -221,6 +241,8 @@ export default function Scene(props: SceneProps) {
     tableStain.position.set(0,.752,-.28);
     blood.add(wallStain, tableStain); blood.visible = false; world.add(blood);
     const muzzle = new THREE.PointLight('#fff1bd', 0, 4, 2); world.add(muzzle);
+    const cinematicLook = cinematicMode ? applyCinematicLook(world, renderer) : null;
+    const film = cinematicMode ? new FilmPipeline(renderer) : null;
 
     const target = new THREE.WebGLRenderTarget(640, CONFIG.PIXEL_HEIGHT, {
       minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter, depthBuffer: true,
@@ -234,13 +256,21 @@ export default function Scene(props: SceneProps) {
       depthTest: false, depthWrite: false, toneMapped: false,
     });
     const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), postMaterial); postScene.add(quad);
+    let cinematicHeight = 720;
     function resize() {
       const bounds = mount!.getBoundingClientRect();
       const aspect = bounds.width / Math.max(1, bounds.height);
-      const width = Math.round(CONFIG.PIXEL_HEIGHT * aspect);
-      renderer.setSize(width, CONFIG.PIXEL_HEIGHT, false);
-      target.setSize(width, CONFIG.PIXEL_HEIGHT);
-      camera.aspect = aspect; camera.updateProjectionMatrix();
+      if (film) {
+        // Full resolution, capped near 1600x900 pixels so laptops keep a steady frame rate.
+        const scale = Math.min(window.devicePixelRatio || 1, Math.sqrt(CONFIG.CINEMATIC_MAX_PIXELS / Math.max(1, bounds.width * bounds.height)));
+        const w = Math.max(1, Math.round(bounds.width * scale)), h = Math.max(1, Math.round(bounds.height * scale));
+        renderer.setSize(w, h, false); film.setSize(w, h); cinematicHeight = h;
+      } else {
+        const width = Math.round(CONFIG.PIXEL_HEIGHT * aspect);
+        renderer.setSize(width, CONFIG.PIXEL_HEIGHT, false);
+        target.setSize(width, CONFIG.PIXEL_HEIGHT);
+      }
+      camera.aspect = aspect; camera.updateProjectionMatrix(); prologueCamera.aspect = aspect; prologueCamera.updateProjectionMatrix();
     }
     const observer = new ResizeObserver(resize); observer.observe(mount); resize();
 
@@ -298,6 +328,7 @@ export default function Scene(props: SceneProps) {
     canvas.addEventListener('pointercancel', pointerUp);
     canvas.addEventListener('lostpointercapture', pointerUp);
 
+    const reactionSounds=new Set<number>();
     let frame = 0, lastTime = performance.now(), startTime = lastTime;
     let previousCards: Round | null | undefined;
     let previousRound = -1, previousRevealed = false, previousEffect: SceneProps['shotEffect'] = null;
@@ -343,6 +374,7 @@ export default function Scene(props: SceneProps) {
       if (state.shotEffect && state.shotEffect !== previousEffect) {
         impulse = state.shotEffect === 'shot' ? 1.5 : .28;
         flash = state.shotEffect === 'shot' ? 1 : 0;if(state.shotEffect==='shot')dustAt=time;
+        if (cinematicLook && state.shotEffect === 'shot') cinematicLook.fx.fireFromGun(actors.gun);
       }
       dust.position.y=-Math.min(1.3,Math.max(0,time-dustAt)*.35);(dust.material as THREE.PointsMaterial).opacity=Math.max(0,1-(time-dustAt)/4)*.5;
       previousEffect = state.shotEffect;
@@ -390,21 +422,50 @@ export default function Scene(props: SceneProps) {
         const facing = camera.quaternion.clone(); camera.lookAt(deckLook);
         camera.quaternion.slerpQuaternions(facing, camera.quaternion.clone(), Math.min(1,leanPeek*2));
       }
-      const contact=state.phase==='HOST_FORCE_SHOT'&&state.forceShotAt!=null?THREE.MathUtils.smoothstep((epoch-state.forceShotAt)/1000,2.4,2.8):0;
+      const contact=state.phase==='HOST_FORCE_SHOT'&&state.forceShotAt!=null&&state.forceTarget!=='ai'?THREE.MathUtils.smoothstep((epoch-state.forceShotAt)/1000,2.4,2.8):0;
       // No camera lunge during the player's grab: the revolver is delivered within reach and taken with a direct reach.
-      if(state.phase==='HOST_FORCE_SHOT'||state.forceShotAt!=null&&!!state.gunTransfer){const before=camera.quaternion.clone();camera.lookAt(HOST_HEAD[0],HOST_HEAD[1]-.02,HOST_HEAD[2]);camera.quaternion.slerpQuaternions(before,camera.quaternion.clone(),THREE.MathUtils.smoothstep((epoch-(state.forceShotAt??epoch))/1000,1.1,2.1));}
+      if(state.forceTarget!=='ai'&&(state.phase==='HOST_FORCE_SHOT'||state.forceShotAt!=null&&!!state.gunTransfer)){const before=camera.quaternion.clone();camera.lookAt(HOST_HEAD[0],HOST_HEAD[1]-.02,HOST_HEAD[2]);camera.quaternion.slerpQuaternions(before,camera.quaternion.clone(),THREE.MathUtils.smoothstep((epoch-(state.forceShotAt??epoch))/1000,1.1,2.1));}
 
+      const prologue = state.cinematic?.stage === 'prologue';
+      // Everything in the room behaves as in the hooded opening; only the camera is outside.
+      const staged = prologue ? { ...state, storyStage: 'hooded', cinematic: { ...state.cinematic!, stage: 'hooded' as const } } : state;
+      if (prologue) {
+        const { shot, t } = prologueShot(cinematicProgress(state.cinematic, epoch)), [from, to, at] = PROLOGUE_SHOTS[shot];
+        const ease = THREE.MathUtils.smoothstep(t, 0, 1) * (motionPreference.matches ? .3 : 1);
+        prologueCamera.position.lerpVectors(prologueFrom.set(...from), prologueTo.set(...to), ease);
+        prologueCamera.lookAt(prologueLook.set(...at));
+        if (shot === 0) prologueCamera.rotation.z += Math.sin(time * .6) * .004;
+        prologueCamera.updateMatrixWorld(true);
+        const tied = (x: number) => new THREE.Vector3(x, .30, .24);
+        surveillanceRig.pose('seated-resting'); surveillanceRig.head.rotation.x += .22; surveillanceRig.head.rotation.y += Math.sin(time * .5) * .08;
+        surveillanceRig.solveHand('left', tied(-.03)); surveillanceRig.solveHand('right', tied(.03));
+      } else if (prologueHood.group.visible) surveillanceRig.pose('seated-resting');
+      prologueHood.group.visible = prologue;
+      canvas.dataset.prologue = String(prologue);
       camera.updateMatrixWorld(true);
       room.update(time, dt, state.danger, state.suspense, impulse, event, epoch, {
         roomNumber: state.roomNumber, phase: state.phase === 'GAME_OVER' && winPose ? 'ENDING_WIN' : state.phase,
-        storyStage: state.storyStage, stageElapsed, cinematic: state.cinematic, distantShot: state.distantShot, ambientEvent: state.ambientEvent,
+        storyStage: staged.storyStage, stageElapsed, cinematic: staged.cinematic, distantShot: state.distantShot, ambientEvent: state.ambientEvent,
+        tension: Math.min(1, (state.chambersFired ?? 0) / 5), triggerHeld: !!state.triggerHeld || state.phase === 'AI_SHOOTING' || state.phase === 'HOST_FORCE_SHOT',
+        guestsGone: state.guestsRemaining === undefined ? undefined : 8 - state.guestsRemaining,
       });
+      cinematicLook?.grade.apply(room.bulbLight);
       const hostVoiceLevel = tableAudio.getVoiceLevel('host'), captiveVoiceLevel = tableAudio.getVoiceLevel('captive');
       const voiceLevel = captiveVoiceLevel;
       const heartbeat = tableAudio.getHeartbeatLevel();camera.rotation.z+=heartbeat*.0015*(motionPreference.matches?.2:1);
       const shotProgress=state.phase==='PLAYER_SHOOTING'?state.triggerProgress??0:state.phase==='HOST_FORCE_SHOT'?Math.min(1,(epoch-(state.forceShotAt??epoch))/3200*.85):state.phase==='AI_SHOOTING'&&state.aiShotStartedAt?Math.min(1,(epoch-state.aiShotStartedAt)/Math.max(1,(state.aiShotDurationMs??2000)-1000)*.85):0;
+      // Pulling the trigger narrows the world onto the revolver (eased back afterwards; gentler with reduced motion).
+      const pushTarget=(state.phase==='PLAYER_SHOOTING'&&state.triggerHeld)||state.phase==='HOST_FORCE_SHOT'?shotProgress:state.phase==='AI_SHOOTING'?shotProgress*.5:0;
+      fovPush+=(pushTarget-fovPush)*Math.min(1,dt*6);
+      const pushedFov=68*(1-.17*THREE.MathUtils.smoothstep(fovPush,0,1)*(motionPreference.matches?.35:1));
+      if(Math.abs(camera.fov-pushedFov)>.01){camera.fov=pushedFov;camera.updateProjectionMatrix();}
+      canvas.dataset.fovPush=fovPush.toFixed(3);
       tableAudio.setSoundState({active:state.phase!=='START'&&!state.dead,fired:state.chambersFired??0,room:roomNumber,progress:shotProgress,holding:!!state.triggerHeld,hesitating:state.phase==='AI_SHOOTING',stress:state.stress??.2,nervous:roomNumber===1,speaking:!!state.speaker});
-      actors.update(time, dt, { ...state,worldSound:tableAudio.getWorldSound(), roomNumber, event, voiceLevel, hostVoiceLevel, captiveVoiceLevel, reducedMotion: motionPreference.matches });
+      actors.update(time, dt, { ...staged,worldSound:tableAudio.getWorldSound(), roomNumber, event, voiceLevel, hostVoiceLevel, captiveVoiceLevel, reducedMotion: motionPreference.matches });
+      if(prologue)actors.playerHands.visible=false;
+      const reactionImpact=actors.captive.userData.reactionImpact;
+      if(reactionImpact&&!reactionSounds.has(reactionImpact.id)){reactionSounds.add(reactionImpact.id);if(reactionSounds.size>64)reactionSounds.delete(reactionSounds.values().next().value!);tableAudio.playReaction(reactionImpact.sound,reactionImpact.position);}
+      camera.rotation.z+=actors.reactionShake*(motionPreference.matches?.25:1);camera.updateMatrixWorld(true);
       tableAudio.setEmitter('gun',actors.gun.getWorldPosition(new THREE.Vector3()).toArray());
       tableAudio.setListener([camera.position.x,camera.position.y-1.2,camera.position.z-1.05],camera.getWorldDirection(new THREE.Vector3()).toArray(),new THREE.Vector3(0,1,0).applyQuaternion(camera.quaternion).toArray());
       for(const [speaker,head]of [['host',actors.hostHead],['captive',actors.captiveHead]] as const)tableAudio.setVoicePosition(speaker,head.getWorldPosition(new THREE.Vector3()).sub(new THREE.Vector3(0,1.2,1.05)).toArray());
@@ -416,11 +477,11 @@ export default function Scene(props: SceneProps) {
         if (body.fidget && body.fidgetAmount > .25 && contactSerial !== body.serial) {
           contactSerial = body.serial; tableAudio.playContact(body.fidget, state.stress ?? .2);
         }
-        const heel = Math.floor(time * (4 + (state.stress ?? 0) * 2));
+        const heel = Math.floor(time * bounceRate(roomNumber));
         if (body.bounce > .008 && lastHeel !== heel) { lastHeel = heel; tableAudio.playContact('heel', state.stress ?? .2); }
       }
-      monitors.update(state, time, epoch);
-      const signalLost = (state.phase === 'ENDING_DEATH' && state.storyStage === 'no-signal') || (state.phase === 'GAME_OVER' && state.dead === 'player');
+      monitors.update(staged, time, epoch);
+      const signalLost = (state.phase === 'ENDING_DEATH' && (state.storyStage === 'no-signal' || state.storyStage === 'payout')) || (state.phase === 'GAME_OVER' && state.dead === 'player');
       monitors.setSignalLost(signalLost);
       postMaterial.uniforms.forcedContact.value=0;
       postMaterial.uniforms.triggerDarkening.value = contact>0 ? .7*contact : state.phase === 'PLAYER_SHOOTING' ? Math.max(0, Math.min(1, state.triggerProgress ?? 0)) : 0;
@@ -470,7 +531,8 @@ export default function Scene(props: SceneProps) {
       canvas.dataset.hammerAngle = actors.hammer.rotation.z.toFixed(4);
       canvas.dataset.tell = state.phase === 'PLAYER_DECISION' ? state.tell?.kind ?? '' : '';
       actors.gun.getWorldPosition(gunPosition);
-      muzzle.position.copy(gunPosition); muzzle.intensity = flash * 22;
+      muzzle.position.copy(gunPosition); muzzle.intensity = flash * (cinematicLook ? 5 : 22);
+      if (cinematicLook) { cinematicLook.shaft.update(time, cinematicHeight); cinematicLook.fx.update(dt); }
       canvas.dataset.yaw = look.yaw.toFixed(5); canvas.dataset.pitch = look.pitch.toFixed(5);
       canvas.dataset.targetYaw = look.targetYaw.toFixed(5); canvas.dataset.targetPitch = look.targetPitch.toFixed(5);
       canvas.dataset.cameraLocked = String(locked); canvas.dataset.phase = state.phase;
@@ -485,9 +547,13 @@ export default function Scene(props: SceneProps) {
       renderer.shadowMap.needsUpdate = renderedFrames++ % 4 === 0;
       const ceilingActive = !signalLost && state.phase !== 'GAME_OVER' && (roomNumber === 3 || state.phase === 'ENDING_DEATH');
       ceilingFeed.render(renderer, time, ceilingActive);
+      monitors.renderTables(renderer, time, { camera: prologue ? prologueCamera : camera, busy: !!state.suspense || ['PLAYER_SHOOTING', 'AI_SHOOTING', 'HOST_FORCE_SHOT'].includes(state.phase) });
+      canvas.dataset.tableVideoFrames = String(monitors.group.userData.videoFrames ?? 0);
       canvas.dataset.ceilingFeed = String(ceilingActive); canvas.dataset.ceilingFrames = String(ceilingFeed.frames);
-      renderer.setRenderTarget(target); renderer.render(world, camera);
       const deathMonitor = state.phase === 'ENDING_DEATH' && state.storyStage !== 'fall';
+      const view = prologue ? prologueCamera : camera;
+      if (film) film.renderScene(world, view);
+      else { renderer.setRenderTarget(target); renderer.render(world, view); }
       postMaterial.uniforms.sceneTexture.value = signalLost ? monitors.signalTexture : deathMonitor ? ceilingFeed.target.texture : target.texture;
       if (++fpsFrames > 0 && now - fpsStart > 1000) {
         canvas.dataset.fps = (fpsFrames * 1000 / (now - fpsStart)).toFixed(1);
@@ -495,7 +561,10 @@ export default function Scene(props: SceneProps) {
         canvas.dataset.triangles = String(renderer.info.render.triangles);
         fpsStart = now; fpsFrames = 0;
       }
-      renderer.setRenderTarget(null); renderer.render(postScene, postCamera);
+      if (film) {
+        for (const key of FILM_EFFECT_UNIFORMS) film.finalMat.uniforms[key].value = postMaterial.uniforms[key].value;
+        film.present(signalLost ? monitors.signalTexture : deathMonitor ? ceilingFeed.target.texture : null);
+      } else { renderer.setRenderTarget(null); renderer.render(postScene, postCamera); }
       frame = requestAnimationFrame(animate);
     }
     frame = requestAnimationFrame(animate);
@@ -525,7 +594,7 @@ export default function Scene(props: SceneProps) {
         }
       });
       textures.forEach(texture => texture.dispose()); materials.forEach(material => material.dispose()); geometries.forEach(geometry => geometry.dispose());
-      quad.geometry.dispose(); postMaterial.dispose(); target.dispose(); renderer.dispose(); canvas.remove();
+      quad.geometry.dispose(); postMaterial.dispose(); target.dispose(); film?.dispose(); cinematicLook?.fx.dispose(); renderer.dispose(); canvas.remove();
     };
   }, []);
 
